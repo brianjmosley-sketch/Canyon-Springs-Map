@@ -1,0 +1,91 @@
+rules_version = '2';
+
+// Canyon Springs Field Map access rules.
+// Roles live in users/{uid}.role:
+//   pending     – signed up, no access until an admin approves
+//   viewer      – can see everything, change nothing
+//   maintenance – maintenance coordinator: can add, edit and finish spots and notes
+//   manager     – same as maintenance, plus can delete anyone's spots and notes and read the activity log
+//   admin       – everything, plus approving people, setting roles and importing Info and scan tags
+// Every spot and note records who added it and who last changed it, and those names must match the
+// signed-in person's profile, so entries can't be made under someone else's name.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function profilePath() { return /databases/$(database)/documents/users/$(request.auth.uid); }
+    function hasProfile() { return signedIn() && exists(profilePath()); }
+    function profile() { return get(profilePath()).data; }
+    function role() { return hasProfile() ? profile().role : 'none'; }
+    function isAdmin() { return role() == 'admin'; }
+    function isLead() { return role() in ['admin', 'manager']; }
+    function canRead() { return role() in ['admin', 'manager', 'maintenance', 'viewer']; }
+    function canWrite() { return role() in ['admin', 'manager', 'maintenance']; }
+    function myName() { return profile().name; }
+    function str(v, max) { return v is string && v.size() <= max; }
+
+    match /users/{uid} {
+      allow get: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin();
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['name', 'email', 'role', 'created'])
+        && request.resource.data.role == 'pending'
+        && str(request.resource.data.name, 60) && request.resource.data.name.size() > 0
+        && request.resource.data.email == request.auth.token.get('email', '');
+      allow update: if isAdmin()
+        && request.resource.data.role in ['pending', 'viewer', 'maintenance', 'manager', 'admin']
+        && str(request.resource.data.name, 60);
+      allow delete: if isAdmin();
+    }
+
+    // Info tab and guard scan tags: approved people read, only admins write.
+    match /content/{docId} {
+      allow read: if canRead();
+      allow write: if isAdmin();
+    }
+
+    function spotOk(d) {
+      return d.keys().hasOnly(['name', 'note', 'cat', 'done', 'lat', 'lon', 'at', 'updated', 'by', 'byName',
+          'updatedBy', 'updatedByName', 'doneAt', 'doneByName'])
+        && str(d.name, 80) && d.name.size() > 0 && str(d.note, 2000)
+        && d.cat in ['note', 'repair', 'irrigation', 'landmark']
+        && d.done is bool && d.lat is number && d.lon is number
+        && d.at is number && d.updated is number
+        && d.updatedBy == request.auth.uid && d.updatedByName == myName();
+    }
+
+    match /spots/{id} {
+      allow read: if canRead();
+      allow create: if canWrite() && spotOk(request.resource.data)
+        && request.resource.data.by == request.auth.uid && request.resource.data.byName == myName();
+      allow update: if canWrite() && spotOk(request.resource.data)
+        && request.resource.data.by == resource.data.by
+        && request.resource.data.byName == resource.data.byName
+        && request.resource.data.at == resource.data.at;
+      allow delete: if (canWrite() && resource.data.by == request.auth.uid) || isLead();
+    }
+
+    match /sectionNotes/{id} {
+      allow read: if canRead();
+      allow create: if canWrite()
+        && request.resource.data.keys().hasOnly(['sec', 'text', 'at', 'by', 'byName'])
+        && str(request.resource.data.sec, 40) && str(request.resource.data.text, 2000)
+        && request.resource.data.text.size() > 0 && request.resource.data.at is number
+        && request.resource.data.by == request.auth.uid && request.resource.data.byName == myName();
+      allow update: if false;
+      allow delete: if (canWrite() && resource.data.by == request.auth.uid) || isLead();
+    }
+
+    // Append-only log of who did what. srv must be the server's clock, so times can't be faked.
+    match /activity/{id} {
+      allow read: if isLead();
+      allow create: if canWrite()
+        && request.resource.data.keys().hasOnly(['uid', 'name', 'action', 'kind', 'ref', 'label', 'at', 'srv'])
+        && request.resource.data.uid == request.auth.uid && request.resource.data.name == myName()
+        && request.resource.data.srv == request.time
+        && str(request.resource.data.label, 200);
+      allow update, delete: if false;
+    }
+  }
+}
