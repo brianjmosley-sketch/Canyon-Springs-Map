@@ -2,7 +2,8 @@ import {
   initializeApp, getAuth, onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword,
   sendPasswordResetEmail, signInWithPopup, GoogleAuthProvider, signOut, updateProfile, connectAuthEmulator,
   initializeFirestore, persistentLocalCache, persistentMultipleTabManager, connectFirestoreEmulator,
-  collection, doc, setDoc, updateDoc, deleteDoc, onSnapshot, getDocs, query, orderBy, limit, writeBatch, serverTimestamp
+  collection, doc, setDoc, updateDoc, deleteDoc, onSnapshot, getDocs, query, orderBy, limit, where as fsWhere, writeBatch, serverTimestamp,
+  arrayUnion, arrayRemove, getStorage, storageRef, uploadBytes, getDownloadURL, deleteObject
 } from './firebase.js';
 import { STREETS, ZONES, SEC_COLORS } from './data.js';
 
@@ -20,6 +21,7 @@ const firebaseConfig = {
 const fbApp = initializeApp(firebaseConfig);
 const auth = getAuth(fbApp);
 const fs = initializeFirestore(fbApp, { ignoreUndefinedProperties: true, localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) });
+const store = getStorage(fbApp);
 if (['localhost', '127.0.0.1'].includes(location.hostname) && new URLSearchParams(location.search).has('emu')) {
   connectAuthEmulator(auth, 'http://127.0.0.1:9099', { disableWarnings: true });
   connectFirestoreEmulator(fs, '127.0.0.1', 8080);
@@ -72,6 +74,8 @@ function el(tag, props, ...kids) {
   for (const k of kids.flat(Infinity)) if (k != null && k !== false) n.append(k.nodeType ? k : String(k));
   return n;
 }
+// replaceChildren() turns null into the text "null", so flatten and drop empties first.
+const fill = (node, ...kids) => node.replaceChildren(...kids.flat(Infinity).filter((k) => k != null && k !== false));
 function toast(msg) { toastEl.textContent = msg; toastEl.classList.add('on'); clearTimeout(toast.t); toast.t = setTimeout(() => toastEl.classList.remove('on'), 2800); }
 const rid = (p) => p + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 const xy = (lon, lat) => [(lon + 98.48) * KX, (lat - LAT0) * KY];
@@ -151,7 +155,10 @@ addEventListener('online', setSync); addEventListener('offline', setSync);
 // ---------- writes ----------
 function logActivity(action, kind, ref, label) {
   if (!can.write()) return;
-  setDoc(doc(fs, 'activity', rid('a')), { uid: me.uid, name: me.name, action, kind, ref, label: String(label || '').slice(0, 120), at: Date.now(), srv: serverTimestamp() }).catch(() => { });
+  const a = { uid: me.uid, name: me.name, action, kind, ref, label: String(label || '').slice(0, 120), at: Date.now(), srv: serverTimestamp() };
+  // While clocked in, stamp the entry with where the person actually was.
+  if (shift && lastFix && Date.now() - lastFix.t < 180000) { a.lat = lastFix.lat; a.lon = lastFix.lon; }
+  setDoc(doc(fs, 'activity', rid('a')), a).catch(() => { });
 }
 function saveSpot(s, isNew) {
   const prev = spots.get(s.id);
@@ -163,7 +170,9 @@ function saveSpot(s, isNew) {
     by: isNew ? me.uid : s.by, byName: isNew ? me.name : s.byName,
     updatedBy: me.uid, updatedByName: me.name,
     doneAt: s.done ? (doneNow ? now : (prev && prev.doneAt) || now) : null,
-    doneByName: s.done ? (doneNow ? me.name : (prev && prev.doneByName) || me.name) : null
+    doneBy: s.done ? (doneNow ? me.uid : (prev && prev.doneBy) || null) : null,
+    doneByName: s.done ? (doneNow ? me.name : (prev && prev.doneByName) || me.name) : null,
+    photos: (prev && prev.photos) || []
   };
   spots.set(s.id, { id: s.id, ...data }); render();
   setDoc(doc(fs, 'spots', s.id), data).catch((e) => toast(errText(e)));
@@ -173,7 +182,8 @@ function saveSpot(s, isNew) {
 }
 function deleteSpot(s) {
   spots.delete(s.id); render();
-  deleteDoc(doc(fs, 'spots', s.id)).catch((e) => toast(errText(e)));
+  Promise.allSettled((s.photos || []).map((p) => deleteObject(storageRef(store, p.path))))
+    .then(() => deleteDoc(doc(fs, 'spots', s.id))).catch((e) => toast(errText(e)));
   logActivity('deleted', 'spot', s.id, s.name);
 }
 function addNote(sec, text) {
@@ -189,6 +199,111 @@ function deleteNote(n) {
 }
 const mayDelete = (item) => can.lead() || (can.write() && item.by === me.uid);
 
+// ---------- photos ----------
+// Phone photos are shrunk to about 1600 px (roughly 200-400 KB) before upload, then kept in Firebase Storage.
+const MAX_PHOTOS = 12;
+const photoJobs = new Map(); // spotId -> { done, total }
+let photoBox = null; // { id, redraw } for the spot sheet that's open
+async function shrink(file, max = 1600, q = 0.72) {
+  let src, w, h, url;
+  try { src = await createImageBitmap(file, { imageOrientation: 'from-image' }); w = src.width; h = src.height; }
+  catch {
+    url = URL.createObjectURL(file); src = new Image(); src.src = url; await src.decode(); w = src.naturalWidth; h = src.naturalHeight;
+  }
+  const k = Math.min(1, max / Math.max(w, h));
+  const c = document.createElement('canvas'); c.width = Math.round(w * k); c.height = Math.round(h * k);
+  c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
+  if (url) URL.revokeObjectURL(url); if (src.close) src.close();
+  const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', q));
+  if (!blob) throw new Error('encode');
+  return { blob, w: c.width, h: c.height };
+}
+function photoErr(e) {
+  const c = String((e && e.code) || '');
+  if (c.includes('unauthorized')) return "Your account can't add or remove photos here.";
+  if (c.includes('bucket') || c.includes('project-not-found') || c.includes('402')) return "Photo storage isn't set up in Firebase yet.";
+  if (c.includes('retry-limit') || c.includes('canceled') || !navigator.onLine) return 'Upload stopped. Check your signal and try again.';
+  if (c.startsWith('storage/')) return 'The photo did not upload. Try again.';
+  return "Couldn't read that photo. Try a different one.";
+}
+async function uploadPhotos(spotId, fileList) {
+  let files = [...fileList].filter((f) => /^image\//.test(f.type) || /\.(jpe?g|png|webp|heic|heif)$/i.test(f.name));
+  if (!files.length) return;
+  if (!navigator.onLine) { toast('Photos need signal. Add them from the spot when you are back online.'); return; }
+  const room = MAX_PHOTOS - ((spots.get(spotId) || {}).photos || []).length;
+  if (room <= 0) { toast('This spot already has ' + MAX_PHOTOS + ' photos.'); return; }
+  if (files.length > room) { toast('Only ' + room + ' more photo' + (room > 1 ? 's fit' : ' fits') + ' on this spot.'); files = files.slice(0, room); }
+  const job = { done: 0, total: files.length, failed: 0 };
+  photoJobs.set(spotId, job); if (photoBox && photoBox.id === spotId) photoBox.redraw();
+  for (const f of files) {
+    try {
+      const { blob, w, h } = await shrink(f);
+      const id = rid('p'), path = 'spots/' + spotId + '/' + id + '.jpg', r = storageRef(store, path);
+      await uploadBytes(r, blob, { contentType: 'image/jpeg', customMetadata: { by: me.uid, spot: spotId } });
+      const url = await getDownloadURL(r);
+      const p = { id, path, url, w, h, at: Date.now(), by: me.uid, byName: me.name };
+      await updateDoc(doc(fs, 'spots', spotId), { photos: arrayUnion(p), updated: Date.now(), updatedBy: me.uid, updatedByName: me.name });
+      logActivity('added photo', 'spot', spotId, (spots.get(spotId) || {}).name);
+    } catch (e) { job.failed++; toast(photoErr(e)); }
+    job.done++; if (photoBox && photoBox.id === spotId) photoBox.redraw();
+  }
+  photoJobs.delete(spotId);
+  if (photoBox && photoBox.id === spotId) photoBox.redraw();
+  if (job.total - job.failed > 0) toast(job.total - job.failed === 1 ? 'Photo added.' : (job.total - job.failed) + ' photos added.');
+}
+const mayDeletePhoto = (p) => can.lead() || (can.write() && p.by === me.uid);
+async function deletePhoto(spotId, p) {
+  try { await deleteObject(storageRef(store, p.path)); }
+  catch (e) { if (!String(e && e.code).includes('object-not-found')) { toast(photoErr(e)); return false; } }
+  updateDoc(doc(fs, 'spots', spotId), { photos: arrayRemove(p), updated: Date.now(), updatedBy: me.uid, updatedByName: me.name }).catch((e) => toast(errText(e)));
+  logActivity('deleted photo', 'spot', spotId, (spots.get(spotId) || {}).name);
+  return true;
+}
+function openPhoto(spotId, index) {
+  let k = index;
+  const list = () => (spots.get(spotId) || {}).photos || [];
+  const img = el('img', { alt: '' }), cap = el('p', {});
+  let armed = false;
+  const close = () => ov.remove();
+  const step = (d) => { const n = list().length; if (!n) return close(); k = (k + d + n) % n; show(); };
+  const prev = el('button', { className: 'btn', type: 'button', 'aria-label': 'Previous photo', onclick: () => step(-1) }, '‹');
+  const next = el('button', { className: 'btn', type: 'button', 'aria-label': 'Next photo', onclick: () => step(1) }, '›');
+  const del = el('button', { className: 'btn danger', type: 'button', onclick: async () => {
+    if (!armed) { armed = true; del.textContent = 'Tap again to delete'; return; }
+    const p = list()[k]; if (!p) return;
+    del.disabled = true;
+    if (await deletePhoto(spotId, p)) { toast('Photo deleted.'); close(); } else del.disabled = false;
+  } }, 'Delete');
+  const ov = el('div', { className: 'lightbox', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Photo', onclick: (e) => { if (e.target === ov) close(); } },
+    img, el('div', { className: 'lbbar' }, cap, el('div', { className: 'lbbtns' }, prev, next, del,
+      el('button', { className: 'btn pri', type: 'button', onclick: close }, 'Close'))));
+  function show() {
+    const ps = list(), p = ps[k]; if (!p) return close();
+    img.src = p.url; img.alt = 'Photo ' + (k + 1) + ' of ' + ps.length;
+    cap.textContent = (ps.length > 1 ? (k + 1) + ' of ' + ps.length + ' · ' : '') + (p.byName || '') + ' · ' + when(p.at);
+    prev.hidden = next.hidden = ps.length < 2; del.hidden = !mayDeletePhoto(p);
+    armed = false; del.textContent = 'Delete';
+  }
+  document.body.append(ov); show(); ov.querySelector('.btn.pri').focus();
+}
+function photoSection(s) {
+  const box = el('div', {});
+  const pick = el('input', { type: 'file', accept: 'image/*', multiple: true, hidden: true, onchange: () => { uploadPhotos(s.id, pick.files); pick.value = ''; } });
+  const redraw = () => {
+    const cur = spots.get(s.id) || s, ps = cur.photos || [], job = photoJobs.get(s.id);
+    fill(box,
+      ps.length ? el('div', { className: 'photos' }, ps.map((p, i) => el('button', { type: 'button', 'aria-label': 'Open photo ' + (i + 1), onclick: () => openPhoto(s.id, i) },
+        el('img', { src: p.url, alt: '', loading: 'lazy' })))) : null,
+      job ? el('p', { className: 'meta', style: 'margin:8px 0 0' }, 'Uploading photo ' + Math.min(job.done + 1, job.total) + ' of ' + job.total + '…') : null,
+      can.write() && ps.length < MAX_PHOTOS ? el('div', { className: 'row', style: 'margin-top:10px' },
+        el('button', { className: 'btn', type: 'button', disabled: !!job, onclick: () => pick.click() },
+          el('span', { 'aria-hidden': 'true' }, '📷'), ps.length ? 'Add more photos' : 'Add photos')) : null,
+      pick);
+  };
+  photoBox = { id: s.id, redraw }; redraw();
+  return box;
+}
+
 // ---------- pins ----------
 function icon(s) {
   const c = (CATS[s.cat] || CATS.note).c;
@@ -203,6 +318,7 @@ function render() {
   }
   $('count').textContent = [...spots.values()].filter((s) => !s.done).length;
   if (sheet.dataset.view === 'list' && openList.redraw) openList.redraw();
+  if (sheet.dataset.view === 'detail' && photoBox) photoBox.redraw();
 }
 
 // ---------- sections ----------
@@ -409,7 +525,7 @@ $('hereBtn').addEventListener('click', () => {
 
 // ---------- sheet views ----------
 function closeSheet() {
-  sheet.hidden = true; document.body.classList.remove('sheet-on'); sheet.dataset.view = ''; sheet.replaceChildren(); openList.redraw = null;
+  sheet.hidden = true; document.body.classList.remove('sheet-on'); sheet.dataset.view = ''; sheet.replaceChildren(); openList.redraw = null; photoBox = null;
   if (usersUnsub) { usersUnsub(); usersUnsub = null; }
   const had = selTag || selLm || selSec;
   clearSelection();
@@ -417,6 +533,7 @@ function closeSheet() {
   render();
 }
 function showSheet(view, ...kids) {
+  if (view !== 'detail') photoBox = null;
   if (usersUnsub && view !== 'users') { usersUnsub(); usersUnsub = null; }
   sheet.dataset.view = view; sheet.replaceChildren(...kids.flat(Infinity).filter((k) => k != null && k !== false)); sheet.hidden = false; document.body.classList.add('sheet-on'); sheet.scrollTop = 0;
 }
@@ -440,19 +557,27 @@ function openForm(s, isNew) {
   cat.addEventListener('change', () => { editing.cat = cat.value; temp.setIcon(icon(editing)); });
   const note = el('textarea', { id: 'f-note', value: s.note || '', placeholder: 'What you saw, what it needs, who to call…', maxLength: 2000 });
   const done = el('input', { type: 'checkbox', id: 'f-done', checked: !!s.done });
+  const picked = el('p', { className: 'meta', style: 'margin:6px 0 0' });
+  const photosIn = el('input', { type: 'file', accept: 'image/*', multiple: true, hidden: true, onchange: () => {
+    const n = photosIn.files.length; picked.textContent = n ? n + (n > 1 ? ' photos' : ' photo') + ' will upload when you save.' : '';
+  } });
   const form = el('form', {
     onsubmit: (ev) => {
       ev.preventDefault();
       const n = name.value.trim(); if (!n) { name.focus(); toast('Give the spot a short name.'); return; }
       const out = { ...editing, name: n, note: note.value.trim(), cat: cat.value, done: done.checked };
+      const files = [...photosIn.files];
       saveSpot(out, isNew);
       closeSheet(); openDetail(out.id); toast(isNew ? 'Spot saved.' : 'Changes saved.');
+      if (files.length) uploadPhotos(out.id, files);
     }
   },
     el('label', { htmlFor: 'f-name' }, 'Name'), name,
     el('label', { htmlFor: 'f-cat' }, 'Type'), cat,
     el('label', { htmlFor: 'f-note' }, 'Notes'), note,
     el('label', { className: 'check', htmlFor: 'f-done' }, done, 'Done / fixed'),
+    el('div', { className: 'row', style: 'margin-top:8px' }, el('button', { className: 'btn', type: 'button', onclick: () => photosIn.click() },
+      el('span', { 'aria-hidden': 'true' }, '📷'), isNew ? 'Add photos' : 'Add more photos')), photosIn, picked,
     el('div', { className: 'row' },
       el('button', { className: 'btn', type: 'button', onclick: () => { const id = editing.id; closeSheet(); if (!isNew) openDetail(id); } }, 'Cancel'),
       el('button', { className: 'btn pri', type: 'submit' }, 'Save spot')));
@@ -487,6 +612,7 @@ function openDetail(id) {
     el('h2', {}, s.name),
     el('p', { className: 'meta' }, where(s.lat, s.lon)),
     s.note ? el('div', { className: 'note' }, s.note) : null,
+    photoSection(s),
     el('p', { className: 'who' }, who.map((w, i) => [i ? el('br') : null, w])),
     el('div', { className: 'row' },
       el('button', { className: 'btn pri', type: 'button', onclick: () => share(text, s.name) }, 'Share'),
@@ -495,16 +621,6 @@ function openDetail(id) {
   focus(s.lat, s.lon);
 }
 
-function dayReport(mineOnly) {
-  const start = new Date(); start.setHours(0, 0, 0, 0); const t0 = start.getTime();
-  const sp = [...spots.values()].filter((s) => (s.updated || s.at) >= t0 && (!mineOnly || s.updatedBy === me.uid || s.by === me.uid)).sort((a, b) => a.at - b.at);
-  const ns = [...secNotes.values()].filter((n) => n.at >= t0 && (!mineOnly || n.by === me.uid)).sort((a, b) => a.at - b.at);
-  const head = 'Canyon Springs, ' + start.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' }) + (mineOnly ? ' · ' + me.name : '');
-  const text = head
-    + (sp.length ? '\n\nSPOTS\n\n' + sp.map((s) => shareText(s).split('\nIn the app:')[0]).join('\n\n') : '')
-    + (ns.length ? '\n\nSECTION NOTES\n' + ns.map((n) => n.sec + (mineOnly ? '' : ' (' + n.byName + ')') + ': ' + n.text).join('\n') : '');
-  return { count: sp.length + ns.length, text };
-}
 function openList() {
   let filter = 'open';
   const q = el('input', { type: 'search', placeholder: 'Search spots, names or scan tags', 'aria-label': 'Search spots or scan tags' });
@@ -518,7 +634,7 @@ function openList() {
       el('span', { className: 'dot', style: '--c:' + (s.done ? '#7A8088' : (CATS[s.cat] || CATS.note).c) }),
       el('span', { className: 'nm' }, s.name + (s.done ? ' (done)' : '')),
       el('span', { className: 'sub' }, where(s.lat, s.lon)),
-      el('span', { className: 'sub' }, (s.byName || '') + ' · ' + when(s.updated || s.at))))));
+      el('span', { className: 'sub' }, (s.byName || '') + ' · ' + when(s.updated || s.at) + ((s.photos || []).length ? ' · 📷 ' + s.photos.length : ''))))));
     if (t) for (const tg of TAGS.filter((x) => String(x.n) === t || (x.addr + ' ' + x.sec + ' ' + x.obj).toLowerCase().includes(t)))
       ul.append(el('li', {}, el('button', { type: 'button', onclick: () => openTag(tg.n) },
         el('span', { className: 'dot', style: '--c:#1F3A5F' }),
@@ -527,12 +643,11 @@ function openList() {
     if (!ul.children.length) ul.replaceChildren(el('li', { className: 'empty' }, t ? 'Nothing matches that search.' : filter === 'done' ? 'No finished spots yet.' : can.write() ? 'No open spots. Tap Add spot, then tap the map.' : 'No open spots.'));
   };
   q.addEventListener('input', draw);
-  const mine = dayReport(true), every = dayReport(false);
+  const t0 = dayStart(Date.now());
+  const today = [...spots.values()].filter((x) => (x.updated || x.at) >= t0).length;
   showSheet('list', closeBtn(), el('h2', {}, 'Spots'),
-    el('p', { className: 'meta' }, spots.size + ' saved · ' + every.count + ' added or changed today', el('br'), 'Tap any section on the map to add notes for it. Type a tag number or street to find a scan tag.'),
-    every.count ? el('div', { className: 'row', style: 'margin-top:0' },
-      can.write() && mine.count ? el('button', { className: 'btn', type: 'button', onclick: () => share(dayReport(true).text, 'My day at Canyon Springs') }, 'Share my day') : null,
-      el('button', { className: 'btn', type: 'button', onclick: () => share(dayReport(false).text, 'Canyon Springs today') }, "Share today's report")) : null,
+    el('p', { className: 'meta' }, spots.size + ' saved · ' + today + ' added or changed today', el('br'), 'Tap any section on the map to add notes for it. Type a tag number or street to find a scan tag.'),
+    can.write() ? el('div', { className: 'row', style: 'margin-top:0' }, el('button', { className: 'btn', type: 'button', onclick: () => openReport() }, 'Daily report')) : null,
     el('div', { className: 'seg' }, segs), q, ul);
   openList.redraw = draw; draw();
 }
@@ -564,6 +679,259 @@ function openInfo() {
   showSheet('info', closeBtn(), el('h2', {}, 'Canyon Springs info'), el('p', { className: 'meta' }, 'Tap a number to call it.'), q, body);
 }
 
+
+// ---------- daily report ----------
+// A plain checklist for the manager: hours on the clock, what got finished, what was found, and section notes.
+const DAY = 86400000;
+const dayStart = (t) => { const x = new Date(t); x.setHours(0, 0, 0, 0); return x.getTime(); };
+const timeOf = (t) => new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+const dur = (ms) => { const m = Math.max(0, Math.round(ms / 60000)); return Math.floor(m / 60) + 'h ' + String(m % 60).padStart(2, '0') + 'm'; };
+const isoDay = (t) => { const d = new Date(t); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
+function place(lat, lon) {
+  const lm = LANDMARKS.map((m) => ({ m, d: dist(lat, lon, m.lat, m.lon) })).sort((a, b) => a.d - b.d)[0];
+  if (lm && lm.d < 60) return lm.m.name;
+  const n = nearest(lat, lon); return n.name + (n.sec ? ', ' + n.sec : '');
+}
+function people() {
+  const m = new Map(), add = (uid, name) => { if (uid && name && !m.has(uid)) m.set(uid, name); };
+  if (me) add(me.uid, me.name);
+  for (const c of crew.values()) add(c.id, c.name);
+  for (const x of spots.values()) { add(x.by, x.byName); add(x.doneBy, x.doneByName); add(x.updatedBy, x.updatedByName); }
+  for (const n of secNotes.values()) add(n.by, n.byName);
+  return [...m].map(([uid, name]) => ({ uid, name })).sort((a, b) => a.name.localeCompare(b.name));
+}
+async function shiftsFor(uid, t0, t1) {
+  try {
+    const q = can.lead()
+      ? query(collection(fs, 'shifts'), fsWhere('start', '>=', t0 - DAY), fsWhere('start', '<', t1))
+      : query(collection(fs, 'shifts'), fsWhere('uid', '==', uid));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => ({ id: d.id, ...d.data() }))
+      .filter((x) => (!uid || x.uid === uid) && x.start < t1 && (x.end == null || x.end > t0)).sort((a, b) => a.start - b.start);
+  } catch { return null; }
+}
+function buildReport(person, t0, shifts) {
+  const t1 = t0 + DAY, inDay = (t) => t >= t0 && t < t1;
+  const { uid, name } = person;
+  const short = (t, max) => { t = String(t || '').split(/\n+/).map((x) => x.trim()).filter(Boolean).join(' · ').replace(/\s+/g, ' '); return t.length > max ? t.slice(0, max - 1) + '…' : t; };
+  const done = [...spots.values()].filter((x) => x.done && x.doneAt && inDay(x.doneAt) && (x.doneBy ? x.doneBy === uid : x.doneByName === name)).sort((a, b) => a.doneAt - b.doneAt);
+  const doneIds = new Set(done.map((x) => x.id));
+  const found = [...spots.values()].filter((x) => inDay(x.at) && x.by === uid && !doneIds.has(x.id)).sort((a, b) => a.at - b.at);
+  const notes = [...secNotes.values()].filter((n) => inDay(n.at) && n.by === uid).sort((a, b) => a.at - b.at);
+  const date = new Date(t0).toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
+  const L = ['CANYON SPRINGS · DAILY REPORT', name, date, ''];
+  if (shifts && shifts.length) {
+    let total = 0;
+    for (const sh of shifts) {
+      const end = sh.end == null ? null : sh.end; total += (end || Date.now()) - sh.start;
+      L.push('Clocked in ' + timeOf(sh.start) + (dayStart(sh.start) !== t0 ? ' (' + new Date(sh.start).toLocaleDateString([], { month: 'short', day: 'numeric' }) + ')' : '')
+        + ' · ' + (end == null ? 'still clocked in' : 'out ' + timeOf(end) + (sh.manualEnd ? ' (entered later)' : '')));
+    }
+    L.push('Time on the clock: ' + dur(total));
+  } else if (shifts) L.push('No clock-in recorded');
+  L.push(done.length + ' completed · ' + found.length + ' reported · ' + notes.length + (notes.length === 1 ? ' section note' : ' section notes'), '');
+  L.push('COMPLETED (' + done.length + ')');
+  if (!done.length) L.push('   None');
+  for (const x of done) { L.push('✅ ' + x.name + ' — ' + place(x.lat, x.lon) + ' · ' + timeOf(x.doneAt)); if (x.note) L.push('      ' + short(x.note, 140)); }
+  L.push('', 'REPORTED (' + found.length + ')');
+  if (!found.length) L.push('   None');
+  for (const x of found) {
+    L.push((x.done ? '✅ ' : '⬜ ') + x.name + ' — ' + place(x.lat, x.lon) + ' · ' + timeOf(x.at) + (x.done ? ' (fixed later by ' + (x.doneByName || 'someone') + ')' : ' (still open)'));
+    if (x.note) L.push('      ' + short(x.note, 140));
+  }
+  L.push('', 'SECTION NOTES (' + notes.length + ')');
+  if (!notes.length) L.push('   None');
+  for (const n of notes) L.push('• ' + n.sec + ', ' + timeOf(n.at) + ': ' + short(n.text, 400));
+  L.push('', 'Sent from the Canyon Springs Field Map');
+  const subject = 'Daily report: ' + name + ', ' + new Date(t0).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
+  return { text: L.join('\n'), subject };
+}
+function openReport(personUid, dayT) {
+  clearSelection(); render();
+  const ppl = can.lead() ? people() : [{ uid: me.uid, name: me.name }];
+  let person = ppl.find((p) => p.uid === (personUid || me.uid)) || ppl[0];
+  const dateIn = el('input', { type: 'date', id: 'r-date', value: isoDay(dayT || Date.now()), max: isoDay(Date.now()) });
+  const who = ppl.length > 1 ? el('select', { id: 'r-who' }, ppl.map((p) => el('option', { value: p.uid, selected: p.uid === person.uid }, p.name))) : null;
+  const box = el('div', { className: 'report', 'aria-live': 'polite' }, 'Building the report…');
+  let saved = ''; try { saved = localStorage.getItem('cs-report-to') || ''; } catch { }
+  const toIn = el('input', { type: 'email', id: 'r-to', value: saved, placeholder: 'manager@example.com', autocomplete: 'email', multiple: true });
+  let cur = { text: '', subject: '' }, n = 0;
+  const build = async () => {
+    const my = ++n;
+    const [y, m, d] = dateIn.value.split('-').map(Number); if (!y) return;
+    const t0 = new Date(y, m - 1, d).getTime();
+    if (who) person = ppl.find((p) => p.uid === who.value) || person;
+    box.textContent = 'Building the report…';
+    const sh = await shiftsFor(person.uid, t0, t0 + DAY);
+    if (my !== n) return;
+    cur = buildReport(person, t0, sh); box.textContent = cur.text;
+  };
+  dateIn.addEventListener('change', build); if (who) who.addEventListener('change', build);
+  const send = el('button', { className: 'btn pri', type: 'button', onclick: () => {
+    const to = toIn.value.trim(); try { localStorage.setItem('cs-report-to', to); } catch { }
+    location.href = 'mailto:' + encodeURI(to) + '?subject=' + encodeURIComponent(cur.subject) + '&body=' + encodeURIComponent(cur.text);
+  } }, 'Email it');
+  showSheet('report', closeBtn(), el('h2', {}, 'Daily report'),
+    el('p', { className: 'meta' }, 'A checklist of what got done. No photos or links, just the list.'),
+    who ? [el('label', { htmlFor: 'r-who' }, 'Person'), who] : null,
+    el('label', { htmlFor: 'r-date' }, 'Day'), dateIn, box,
+    el('label', { htmlFor: 'r-to' }, 'Send to'), toIn,
+    el('p', { className: 'meta', style: 'margin:4px 0 0' }, 'Saved on this phone for next time. Separate more than one with commas.'),
+    el('div', { className: 'row' }, send,
+      el('button', { className: 'btn', type: 'button', onclick: () => share(cur.text, cur.subject) }, 'Share'),
+      el('button', { className: 'btn', type: 'button', onclick: () => copy(cur.text) }, 'Copy')));
+  build();
+}
+
+// ---------- clock in / out and crew locations ----------
+// While someone is clocked in and has the app open, their position is sent to crew/{uid} for managers.
+// Clocking out clears it. Browsers can't read GPS with the app closed or the screen off.
+let shift = null, crew = new Map(), shiftWatch = null, lastFix = null, lastSent = null, locState = 'off';
+const crewLayer = L.layerGroup().addTo(map);
+const clockBtn = $('clockBtn');
+function updateClock() {
+  clockBtn.hidden = !can.write();
+  if (shift) { clockBtn.classList.add('on'); clockBtn.textContent = 'On shift · ' + dur(Date.now() - shift.start); clockBtn.setAttribute('aria-label', 'On shift for ' + dur(Date.now() - shift.start) + '. Open shift'); }
+  else { clockBtn.classList.remove('on'); clockBtn.textContent = 'Clock in'; clockBtn.removeAttribute('aria-label'); }
+  drawCrew();
+  if (sheet.dataset.view === 'shift' && openShift.redraw) openShift.redraw();
+}
+setInterval(updateClock, 30000);
+function sendFix(force) {
+  if (!shift || !lastFix) return;
+  const now = Date.now();
+  const moved = !lastSent || dist(lastFix.lat, lastFix.lon, lastSent.lat, lastSent.lon) > 25;
+  if (!force && lastSent && !(now - lastSent.t > 120000 || (moved && now - lastSent.t > 30000))) return;
+  lastSent = { lat: lastFix.lat, lon: lastFix.lon, t: now };
+  updateDoc(doc(fs, 'crew', me.uid), { lat: lastFix.lat, lon: lastFix.lon, acc: Math.round(lastFix.acc), at: now, srv: serverTimestamp() }).catch(() => { });
+}
+function startShiftTracking() {
+  if (shiftWatch != null || !navigator.geolocation) { if (!navigator.geolocation) locState = 'none'; return; }
+  locState = 'waiting';
+  shiftWatch = navigator.geolocation.watchPosition((p) => {
+    lastFix = { lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy, t: Date.now() };
+    const first = locState !== 'on'; locState = 'on'; sendFix(first);
+    if (first && sheet.dataset.view === 'shift' && openShift.redraw) openShift.redraw();
+  }, (e) => {
+    if (e.code === 1) { locState = 'blocked'; toast("Location is blocked, so managers can't see where you are. Allow it in your phone settings."); stopShiftTracking(true); }
+  }, { enableHighAccuracy: true, maximumAge: 15000, timeout: 30000 });
+}
+function stopShiftTracking(keepState) {
+  if (shiftWatch != null) navigator.geolocation.clearWatch(shiftWatch);
+  shiftWatch = null; lastSent = null; if (!keepState) locState = 'off';
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && shift) { startShiftTracking(); sendFix(true); } });
+function noticeSeen() { try { return localStorage.getItem('cs-loc-notice') === '1'; } catch { return false; } }
+function clockIn() {
+  try { localStorage.setItem('cs-loc-notice', '1'); } catch { }
+  const id = rid('w'), now = Date.now();
+  shift = { id, start: now };
+  setDoc(doc(fs, 'shifts', id), { uid: me.uid, name: me.name, start: now, end: null, srvStart: serverTimestamp(), srvEnd: null, manualEnd: false }).catch((e) => toast(errText(e)));
+  setDoc(doc(fs, 'crew', me.uid), { name: me.name, onShift: true, shiftId: id, shiftStart: now, lat: null, lon: null, acc: null, at: null, srv: serverTimestamp() }).catch((e) => toast(errText(e)));
+  startShiftTracking();
+  logActivity('clocked in', 'shift', id, timeOf(now));
+  updateClock(); toast('Clocked in at ' + timeOf(now) + '.');
+}
+function clockOut(endAt, manual) {
+  const sh = shift; if (!sh) return;
+  const end = endAt || Date.now();
+  updateDoc(doc(fs, 'shifts', sh.id), { end, srvEnd: serverTimestamp(), manualEnd: !!manual }).catch((e) => toast(errText(e)));
+  logActivity('clocked out', 'shift', sh.id, dur(end - sh.start) + ' on the clock');
+  setDoc(doc(fs, 'crew', me.uid), { name: me.name, onShift: false, shiftId: null, shiftStart: null, lat: null, lon: null, acc: null, at: null, srv: serverTimestamp() }).catch(() => { });
+  shift = null; stopShiftTracking(); updateClock();
+  return end - sh.start;
+}
+function openShift() {
+  clearSelection(); render();
+  const body = el('div', {});
+  const redraw = () => {
+    if (!shift) {
+      fill(body,
+        el('h2', {}, 'Clock in'),
+        el('div', { className: 'note' }, 'While you are clocked in and this app is open, your location is shared with managers so they can see where the crew is working. It stops when you clock out. Your clock-in and clock-out times go on your daily report.'),
+        el('div', { className: 'row' }, el('button', { className: 'btn ok', type: 'button', onclick: () => { clockIn(); openShift(); } }, 'Clock in now')));
+      return;
+    }
+    const age = Date.now() - shift.start, old = age > 14 * 3600000;
+    const loc = { on: 'Your location is shared with managers while this app is open.', waiting: 'Finding your location…', blocked: "Location is blocked on this phone, so managers can't see where you are. Allow it in your phone settings for this app.", none: "This phone can't share its location.", off: 'Location sharing is starting…' }[locState];
+    const endIn = old ? el('input', { type: 'datetime-local', id: 's-end', value: isoDay(shift.start + 8 * 3600000) + 'T' + new Date(shift.start + 8 * 3600000).toTimeString().slice(0, 5) }) : null;
+    fill(body,
+      el('span', { className: 'chip', style: '--c:#2B8A3E' }, el('b'), 'On shift'),
+      el('h2', {}, dur(age) + ' on the clock'),
+      el('p', { className: 'meta' }, 'Clocked in ' + new Date(shift.start).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' })),
+      el('div', { className: 'note' }, loc),
+      old ? [el('p', { className: 'meta', style: 'margin-top:14px' }, "You're still clocked in from " + new Date(shift.start).toLocaleDateString([], { weekday: 'long' }) + '. Enter when you actually left. Your manager sees that it was entered later.'),
+        el('label', { htmlFor: 's-end' }, 'Clocked out at'), endIn] : null,
+      el('div', { className: 'row' },
+        el('button', { className: 'btn pri', type: 'button', onclick: () => {
+          let end = null;
+          if (endIn) { end = new Date(endIn.value).getTime(); if (!end || end <= shift.start || end > Date.now()) { toast('Pick a time after you clocked in and not in the future.'); return; } }
+          const start = shift.start, worked = clockOut(end, !!endIn);
+          toast('Clocked out. ' + dur(worked) + ' on the clock.');
+          openReport(me.uid, start);
+        } }, 'Clock out'),
+        el('button', { className: 'btn', type: 'button', onclick: () => openReport() }, 'Daily report')));
+  };
+  openShift.redraw = redraw;
+  showSheet('shift', closeBtn(), body); redraw();
+}
+clockBtn.addEventListener('click', () => {
+  if (sheet.dataset.view === 'shift') { closeSheet(); return; }
+  if (!shift && noticeSeen()) { clockIn(); return; }
+  openShift();
+});
+
+const initials = (n) => String(n || '?').split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join('');
+const ago = (t) => { const m = Math.round((Date.now() - t) / 60000); return m < 1 ? 'just now' : m < 60 ? m + ' min ago' : dur(Date.now() - t) + ' ago'; };
+function drawCrew() {
+  crewLayer.clearLayers();
+  if (!can.lead()) return;
+  for (const c of crew.values()) {
+    if (!c.onShift || c.lat == null) continue;
+    const stale = Date.now() - (c.at || 0) > 10 * 60000;
+    L.marker([c.lat, c.lon], { icon: L.divIcon({ className: '', html: '<div class="crewdot' + (stale ? ' stale' : '') + '">' + initials(c.name) + '</div>', iconSize: [32, 32], iconAnchor: [16, 16] }), title: c.name + ', seen ' + ago(c.at), keyboard: true, zIndexOffset: 1500 })
+      .on('click', () => openCrewMember(c.id)).addTo(crewLayer);
+  }
+}
+function openCrewMember(uid) {
+  const c = crew.get(uid); if (!c) return;
+  clearSelection(); render();
+  showSheet('crewone', closeBtn(),
+    el('span', { className: 'chip', style: '--c:' + (c.onShift ? '#2B8A3E' : '#7A8088') }, el('b'), c.onShift ? 'On shift' : 'Off shift'),
+    el('h2', {}, c.name),
+    c.onShift ? el('p', { className: 'meta' }, 'Clocked in ' + timeOf(c.shiftStart) + ' · ' + dur(Date.now() - c.shiftStart) + ' on the clock') : null,
+    c.onShift && c.lat != null ? el('p', { className: 'meta' }, 'Last seen ' + ago(c.at) + ' · ' + place(c.lat, c.lon) + (c.acc ? ' (±' + c.acc + ' m)' : '')) : c.onShift ? el('p', { className: 'meta' }, "No location yet. Their app may be closed or location may be off.") : null,
+    el('div', { className: 'row' },
+      c.onShift && c.lat != null ? el('a', { className: 'btn', href: gmapsLL(c.lat, c.lon), target: '_blank', rel: 'noopener' }, 'Open in Maps') : null,
+      el('button', { className: 'btn pri', type: 'button', onclick: () => openReport(uid) }, 'Daily report')));
+  if (c.onShift && c.lat != null) focus(c.lat, c.lon);
+}
+async function openCrew() {
+  clearSelection(); render();
+  const now = [...crew.values()].filter((c) => c.onShift).sort((a, b) => a.name.localeCompare(b.name));
+  const hours = el('ul', { className: 'nlist' }, el('li', { className: 'empty' }, 'Loading…'));
+  showSheet('crew', closeBtn(), el('h2', {}, 'Crew & hours'),
+    el('p', { className: 'meta' }, 'Locations show only while someone is clocked in with the app open.'),
+    el('h3', {}, 'On shift now (' + now.length + ')'),
+    now.length ? el('ul', { className: 'list' }, now.map((c) => el('li', {}, el('button', { type: 'button', onclick: () => openCrewMember(c.id) },
+      el('span', { className: 'dot', style: '--c:' + (c.lat != null && Date.now() - c.at < 600000 ? '#2B8A3E' : '#7A8088') }),
+      el('span', { className: 'nm' }, c.name),
+      el('span', { className: 'sub' }, 'Since ' + timeOf(c.shiftStart) + ' · ' + (c.lat != null ? 'seen ' + ago(c.at) : 'no location yet')))))) : el('p', { className: 'empty' }, 'Nobody is clocked in.'),
+    el('h3', {}, 'Today'), hours);
+  const t0 = dayStart(Date.now()), list = await shiftsFor(null, t0, t0 + DAY);
+  if (sheet.dataset.view !== 'crew') return;
+  if (!list) { hours.replaceChildren(el('li', { className: 'empty' }, "Couldn't load today's hours.")); return; }
+  const by = new Map();
+  for (const sh of list) { if (!by.has(sh.uid)) by.set(sh.uid, { name: sh.name, items: [] }); by.get(sh.uid).items.push(sh); }
+  hours.replaceChildren(...[...by].map(([uid, g]) => {
+    const total = g.items.reduce((a, sh) => a + ((sh.end || Date.now()) - Math.max(sh.start, t0)), 0);
+    return el('li', {}, el('time', {}, g.name + ' · ' + dur(total)),
+      el('p', {}, g.items.map((sh) => timeOf(sh.start) + '–' + (sh.end ? timeOf(sh.end) + (sh.manualEnd ? ' (entered later)' : '') : 'now')).join(', ')),
+      el('button', { className: 'btn', type: 'button', onclick: () => openReport(uid) }, 'Daily report'));
+  }));
+  if (!by.size) hours.replaceChildren(el('li', { className: 'empty' }, 'No one has clocked in today.'));
+}
+
 // ---------- menu, users, activity, import ----------
 let installEvt = null;
 addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installEvt = e; });
@@ -575,11 +943,13 @@ function openMenu() {
     : !standalone() && isIOS ? el('div', { className: 'note' }, 'To install on iPhone: tap the Share button in Safari, then Add to Home Screen.') : null;
   showSheet('menu', closeBtn(), el('h2', {}, me.name), el('p', { className: 'meta' }, me.email, el('br'), ROLES[me.role]),
     install,
+    can.write() ? el('div', { className: 'row' }, el('button', { className: 'btn', type: 'button', onclick: () => openReport() }, 'Daily report'),
+      can.lead() ? el('button', { className: 'btn', type: 'button', onclick: openCrew }, 'Crew & hours') : null) : null,
     el('div', { className: 'row' }, can.lead() ? el('button', { className: 'btn', type: 'button', onclick: openActivity }, 'Activity log') : null,
       can.admin() ? el('button', { className: 'btn', type: 'button', onclick: openUsers }, 'People & roles') : null),
     can.admin() ? el('div', { className: 'row' }, el('button', { className: 'btn', type: 'button', onclick: openImport }, 'Import setup file')) : null,
     el('div', { className: 'row' }, el('button', { className: 'btn danger', type: 'button', onclick: () => { closeSheet(); signOut(auth); } }, 'Sign out')),
-    el('p', { className: 'fine' }, 'Location is only used on this phone, to show where you are and to drop pins. It is not sent to anyone.'));
+    el('p', { className: 'fine' }, can.write() ? 'Your location is shared with managers only while you are clocked in and the app is open. The rest of the time it stays on this phone.' : 'Location is only used on this phone, to show where you are and to drop pins.'));
 }
 $('menuBtn').addEventListener('click', () => (sheet.dataset.view === 'menu' ? closeSheet() : openMenu()));
 
@@ -611,7 +981,9 @@ async function openActivity() {
   try {
     const snap = await getDocs(query(collection(fs, 'activity'), orderBy('at', 'desc'), limit(150)));
     const rows = snap.docs.map((d) => d.data());
-    ul.replaceChildren(...rows.map((a) => el('li', {}, el('time', {}, when(a.at)), el('p', {}, a.name + ' ' + a.action + (a.kind === 'spot' ? ' spot: ' : a.kind === 'user' ? ' for ' : ' · ') + a.label))));
+    ul.replaceChildren(...rows.map((a) => el('li', {}, el('time', {}, when(a.at)),
+      el('p', {}, a.name + ' ' + a.action + (a.kind === 'spot' ? ' spot: ' : a.kind === 'user' ? ' for ' : ' · ') + a.label,
+        a.lat != null ? [' · ', el('a', { href: gmapsLL(a.lat, a.lon), target: '_blank', rel: 'noopener' }, 'where')] : null))));
     if (!rows.length) ul.replaceChildren(el('li', { className: 'empty' }, 'Nothing yet.'));
   } catch (e) { ul.replaceChildren(el('li', { className: 'empty' }, errText(e))); }
 }
@@ -642,14 +1014,19 @@ function openImport() {
 
 $('infoBtn').addEventListener('click', () => (sheet.dataset.view === 'info' ? closeSheet() : openInfo()));
 $('listBtn').addEventListener('click', () => (sheet.dataset.view === 'list' ? closeSheet() : openList()));
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { if (placing) stopPlacing(); else if (!sheet.hidden) closeSheet(); } });
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  const lb = document.querySelector('.lightbox');
+  if (lb) lb.remove(); else if (placing) stopPlacing(); else if (!sheet.hidden) closeSheet();
+});
 
 // ---------- data subscriptions ----------
 let dataUnsubs = [], deepLink = location.hash.slice(1);
 function stopData() {
   dataUnsubs.forEach((u) => u()); dataUnsubs = [];
   spots = new Map(); secNotes = new Map(); TAGS = []; INFO = null; sync.spots = null;
-  closeSheet(); stopPlacing(); setTagToggle(); drawTags(); render();
+  shift = null; stopShiftTracking(); crew = new Map();
+  closeSheet(); stopPlacing(); setTagToggle(); drawTags(); render(); updateClock();
 }
 function startData() {
   stopData();
@@ -669,6 +1046,16 @@ function startData() {
     TAGS = (snap.exists() && snap.data().list) || []; setTagToggle(); drawTags();
   }, () => { }));
   dataUnsubs.push(onSnapshot(doc(fs, 'content', 'info'), (snap) => { INFO = snap.exists() ? snap.data() : null; }, () => { }));
+  if (can.write()) dataUnsubs.push(onSnapshot(doc(fs, 'crew', me.uid), (snap) => {
+    const c = snap.exists() ? snap.data() : null;
+    if (c && c.onShift && c.shiftId) { shift = { id: c.shiftId, start: c.shiftStart }; startShiftTracking(); }
+    else if (!snap.metadata.hasPendingWrites) { shift = null; stopShiftTracking(); }
+    updateClock();
+  }, () => { }));
+  if (can.lead()) dataUnsubs.push(onSnapshot(collection(fs, 'crew'), (snap) => {
+    crew = new Map(snap.docs.map((d) => [d.id, { id: d.id, ...d.data() }])); drawCrew();
+  }, () => { }));
+  updateClock();
 }
 
 // ---------- sign-in screens ----------

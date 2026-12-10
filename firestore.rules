@@ -47,7 +47,8 @@ service cloud.firestore {
 
     function spotOk(d) {
       return d.keys().hasOnly(['name', 'note', 'cat', 'done', 'lat', 'lon', 'at', 'updated', 'by', 'byName',
-          'updatedBy', 'updatedByName', 'doneAt', 'doneByName'])
+          'updatedBy', 'updatedByName', 'doneAt', 'doneBy', 'doneByName', 'photos'])
+        && (!('photos' in d) || (d.photos is list && d.photos.size() <= 12))
         && str(d.name, 80) && d.name.size() > 0 && str(d.note, 2000)
         && d.cat in ['note', 'repair', 'irrigation', 'landmark']
         && d.done is bool && d.lat is number && d.lon is number
@@ -78,14 +79,41 @@ service cloud.firestore {
     }
 
     // Append-only log of who did what. srv must be the server's clock, so times can't be faked.
+    // lat/lon are added while the person is clocked in.
     match /activity/{id} {
       allow read: if isLead();
       allow create: if canWrite()
-        && request.resource.data.keys().hasOnly(['uid', 'name', 'action', 'kind', 'ref', 'label', 'at', 'srv'])
+        && request.resource.data.keys().hasOnly(['uid', 'name', 'action', 'kind', 'ref', 'label', 'at', 'srv', 'lat', 'lon'])
         && request.resource.data.uid == request.auth.uid && request.resource.data.name == myName()
         && request.resource.data.srv == request.time
         && str(request.resource.data.label, 200);
       allow update, delete: if false;
+    }
+
+    // Live position while clocked in. Each person writes only their own; managers and admins read everyone's.
+    match /crew/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isLead());
+      allow create, update: if canWrite() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['name', 'onShift', 'shiftId', 'shiftStart', 'lat', 'lon', 'acc', 'at', 'srv'])
+        && request.resource.data.name == myName() && request.resource.data.onShift is bool
+        && request.resource.data.srv == request.time;
+      allow delete: if isAdmin();
+    }
+
+    // Clock-in records. Start and end carry the server's clock (srvStart, srvEnd) next to the times shown.
+    // A shift can only be closed once, by the person who opened it.
+    match /shifts/{id} {
+      allow read: if signedIn() && (resource.data.uid == request.auth.uid || isLead());
+      allow create: if canWrite()
+        && request.resource.data.keys().hasOnly(['uid', 'name', 'start', 'end', 'srvStart', 'srvEnd', 'manualEnd'])
+        && request.resource.data.uid == request.auth.uid && request.resource.data.name == myName()
+        && request.resource.data.start is number && request.resource.data.end == null
+        && request.resource.data.srvStart == request.time && request.resource.data.srvEnd == null;
+      allow update: if canWrite() && resource.data.uid == request.auth.uid && resource.data.end == null
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['end', 'srvEnd', 'manualEnd'])
+        && request.resource.data.end is number && request.resource.data.end > resource.data.start
+        && request.resource.data.srvEnd == request.time;
+      allow delete: if false;
     }
   }
 }

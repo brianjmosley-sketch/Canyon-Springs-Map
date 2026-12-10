@@ -23,6 +23,16 @@ Every spot shows who added it, who marked it done and who last changed it. Names
 5. **Firestore Database → Data → users →** your document: change `role` from `pending` to `admin`. The app opens the map by itself.
 6. In the app: **Menu → Import setup file** and pick `canyon-springs-setup.json` (kept privately, never in this repo). That loads the Info tab, the 42 scan tags and the spots and notes from the old map.
 
+## Photos (needs the Blaze plan)
+
+1. Upgrade the project to **Blaze** (pay as you go) and set a small budget alert in Google Cloud billing.
+2. **Storage → Get started**, pick a US region (`us-central1`, `us-east1` or `us-west1` keep it in the always-free tier).
+3. **Storage → Rules**: paste `storage.rules` and publish. Allow Storage to read Firestore if the console asks: the photo rules check each person's role there.
+
+## Clock in and crew locations
+
+Crew tap **Clock in** on the map. While clocked in with the app open, their position is shared with managers and admins (Menu → Crew & hours, and green dots on the map). Clocking out clears it. Web apps can't read GPS with the app closed or the screen off, so positions show "last seen" times.
+
 ## Adding people
 
 Coworkers open the link, tap **New here** and sign up. Then **Menu → People & roles** and pick their role.
@@ -41,7 +51,8 @@ No contacts, codes or scan-tag locations live here. Those sit in Firestore behin
 - `firebase.js` – Firebase SDK 13.4.0, bundled
 - `leaflet.js`, `leaflet.css`, `map.webp` – map library and the map image
 - `sw.js`, `manifest.webmanifest`, `icons/` – offline support and install
-- `firestore.rules` – database access rules (paste into the console)
+- `firestore.rules` – database access rules (paste into Firestore → Rules)
+- `storage.rules` – photo access rules (paste into Storage → Rules)
 
 When you change `app.js`, `index.html` or the map, bump `VERSION` in `sw.js` so phones pick up the new copy.
 

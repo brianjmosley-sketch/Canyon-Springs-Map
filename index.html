@@ -50,7 +50,25 @@ button,input,select,textarea{font:inherit;color:inherit}
 .tagtoggle{top:10px;left:10px}
 .locate{right:10px;bottom:calc(84px + env(safe-area-inset-bottom));width:48px;height:48px;padding:0;border-radius:50%}
 .mapbtn[aria-pressed=true]{background:var(--navy);border-color:var(--navy);color:#fff}
-.placing .tagtoggle{display:none}
+.placing .tagtoggle,.placing .clock{display:none}
+.clock{top:10px;left:10px;font-weight:750;color:#2B8A3E;border-color:#2B8A3E}
+.clock.on{background:#2B8A3E;border-color:#2B8A3E;color:#fff}
+.clock.on::before{content:"";width:9px;height:9px;border-radius:50%;background:#fff;animation:pulse 2s ease-in-out infinite}
+@keyframes pulse{50%{opacity:.35}}
+.clock:not([hidden])~.tagtoggle{top:62px}
+.btn.ok{background:#2B8A3E;border-color:#2B8A3E;color:#fff}
+.crewdot{width:32px;height:32px;border-radius:50%;background:#2B8A3E;color:#fff;border:3px solid #fff;box-shadow:0 0 0 2px rgba(43,138,62,.45),0 2px 6px rgba(0,0,0,.35);display:grid;place-items:center;font:800 12px/1 system-ui,sans-serif}
+.crewdot.stale{background:#7A8088;box-shadow:0 2px 6px rgba(0,0,0,.35)}
+.photos{display:grid;grid-template-columns:repeat(auto-fill,minmax(86px,1fr));gap:6px;margin-top:12px}
+.photos button{padding:0;border:0;border-radius:8px;overflow:hidden;aspect-ratio:1;background:var(--field);cursor:pointer}
+.photos img{width:100%;height:100%;object-fit:cover;display:block}
+.lightbox{position:fixed;inset:0;z-index:3000;background:rgba(10,12,15,.94);display:flex;flex-direction:column;padding:calc(10px + env(safe-area-inset-top)) 10px calc(10px + env(safe-area-inset-bottom))}
+.lightbox img{flex:1;min-height:0;width:100%;object-fit:contain}
+.lbbar{color:#fff;padding-top:8px}
+.lbbar p{margin:0 0 8px;font-size:14px;color:#C9CED6;text-align:center}
+.lbbtns{display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
+.lbbtns .btn{min-width:56px}
+.report{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--field);border-radius:10px;padding:12px;margin-top:14px;font-size:14.5px;line-height:1.55}
 .pin{width:28px;height:28px;border-radius:50% 50% 50% 0;transform:rotate(-45deg);background:var(--c);border:2.5px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,.4);display:grid;place-items:center}
 .pin i{width:8px;height:8px;border-radius:50%;background:#fff;display:block}
 .pin.done{background:#7A8088}
@@ -152,6 +170,7 @@ textarea{min-height:110px;resize:vertical}
 
 <main class="stage" id="stage">
   <div id="map" role="application" aria-label="Canyon Springs map. Drag to pan, pinch or use the zoom buttons."></div>
+  <button class="btn mapbtn clock" id="clockBtn" type="button" hidden>Clock in</button>
   <button class="btn mapbtn tagtoggle" id="tagToggle" type="button" aria-pressed="false" hidden>Show scan tags</button>
   <button class="btn mapbtn locate" id="locateBtn" type="button" aria-pressed="false" aria-label="Show my location"><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg></button>
   <div class="banner" id="banner" hidden><span>Tap the map where the spot is</span><button class="btn" id="hereBtn" type="button">Use my location</button><button class="btn" id="cancelPlace" type="button">Cancel</button></div>

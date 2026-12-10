@@ -1,6 +1,6 @@
 // Keeps the app shell on the phone so the map opens with no signal.
 // Bump VERSION whenever app.js, index.html or the map image changes.
-const VERSION = 'cs-map-v1';
+const VERSION = 'cs-map-v2';
 const SHELL = ['./', 'index.html', 'app.js', 'data.js', 'firebase.js', 'leaflet.js', 'leaflet.css', 'map.webp',
   'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'];
 

@@ -1,0 +1,21 @@
+rules_version = '2';
+
+// Canyon Springs Field Map photo rules. Roles come from the same users/{uid} documents in Firestore.
+service firebase.storage {
+  match /b/{bucket}/o {
+    function signedIn() { return request.auth != null; }
+    function role() { return firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.role; }
+
+    match /spots/{spotId}/{file} {
+      allow read: if signedIn() && role() in ['admin', 'manager', 'maintenance', 'viewer'];
+      // Photos only, under 5 MB, tagged with who uploaded them.
+      allow create: if signedIn() && role() in ['admin', 'manager', 'maintenance']
+        && request.resource.size < 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*')
+        && request.resource.metadata.by == request.auth.uid;
+      allow update: if false;
+      // Managers and admins can remove any photo; everyone else only their own.
+      allow delete: if signedIn() && (role() in ['admin', 'manager'] || resource.metadata.by == request.auth.uid);
+    }
+  }
+}
