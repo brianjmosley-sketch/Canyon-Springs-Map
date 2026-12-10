@@ -7,7 +7,7 @@ service firebase.storage {
     function role() { return firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.role; }
 
     match /spots/{spotId}/{file} {
-      allow read: if signedIn() && role() in ['admin', 'manager', 'maintenance', 'viewer'];
+      allow read: if signedIn() && role() in ['admin', 'manager', 'maintenance', 'viewer', 'board'];
       // Photos only, under 5 MB, tagged with who uploaded them.
       allow create: if signedIn() && role() in ['admin', 'manager', 'maintenance']
         && request.resource.size < 5 * 1024 * 1024
@@ -21,8 +21,8 @@ service firebase.storage {
     // Resident report photos: the resident who sent the report adds them; staff and that resident can view.
     match /reports/{reportId}/{file} {
       function owner() { return firestore.get(/databases/(default)/documents/reports/$(reportId)).data.uid; }
-      allow read: if signedIn() && (role() in ['admin', 'manager', 'maintenance', 'viewer'] || owner() == request.auth.uid);
-      allow create: if signedIn() && role() == 'resident' && owner() == request.auth.uid
+      allow read: if signedIn() && (role() in ['admin', 'manager', 'maintenance', 'viewer', 'board'] || owner() == request.auth.uid);
+      allow create: if signedIn() && role() in ['resident', 'board'] && owner() == request.auth.uid
         && request.resource.size < 5 * 1024 * 1024
         && request.resource.contentType.matches('image/.*')
         && request.resource.metadata.by == request.auth.uid;

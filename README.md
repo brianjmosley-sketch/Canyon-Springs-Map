@@ -11,6 +11,7 @@ A phone app for the Canyon Springs crew: the cleaned-up site map, spots with not
 | Maintenance coordinator | ✓ | ✓ (deletes own only) | – | – |
 | Manager | ✓ | ✓ | ✓ | – |
 | Admin | ✓ | ✓ | ✓ | ✓ |
+| Board member | Day-to-day work, timelines, dashboard, resident reports without names | Comments on work orders, sends reports | – | – |
 | Resident | Only their own reports | Sends reports, photos and messages | – | – |
 | Suspended | – | – | – | – |
 
@@ -34,6 +35,19 @@ Every spot shows who added it, who marked it done and who last changed it. Names
 ## Clock in and crew locations
 
 Crew tap **Clock in** on the map. While clocked in with the app open, their position is shared with managers and admins (Menu → Crew & hours, and green dots on the map). Clocking out clears it. Web apps can't read GPS with the app closed or the screen off, so positions show "last seen" times.
+
+## Work orders and timers
+
+Every spot has a priority. Targets, counted from when the problem was first reported:
+
+| Priority | Assign within | Fix within |
+|---|---|---|
+| Urgent (safety) | 4 hours | 24 hours |
+| Normal | 1 day | 7 days |
+| Low | 3 days | 30 days |
+| Info only | – | – |
+
+Managers and admins assign anyone; maintenance coordinators can take a work order. Stages: assigned → in progress → waiting on (parts, vendor, homeowner, weather, a board decision, management approval) → done. The clock turns amber at 75% of the target and red when overdue. Every change goes on the work order's timeline, which staff and board members can read and post to. The **Dashboard** shows open, overdue, urgent, fixed this week, typical time to fix and on-time rate, plus what's waiting on a board decision, with a shareable summary.
 
 ## Resident reports
 

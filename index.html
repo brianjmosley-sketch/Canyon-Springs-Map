@@ -90,6 +90,30 @@ button,input,select,textarea{font:inherit;color:inherit}
 .thread time{display:block;font-size:12.5px;color:var(--mute)}
 .thread li.staff time{color:#1864AB}
 .thread p{margin:2px 0 0;white-space:pre-wrap;overflow-wrap:anywhere}
+.badge.brd{background:#F3F0FF;color:#5F3DC4}
+.pin.late{box-shadow:0 0 0 3px #fff,0 0 0 6px #C92A2A,0 2px 6px rgba(0,0,0,.4)}
+.clk{display:inline-block;font-size:12.5px;font-weight:750;padding:1px 8px;border-radius:99px;background:#D3F9D8;color:#1B5E20;vertical-align:1px}
+.clk.soon{background:#FFF3BF;color:#7A4D00}.clk.late{background:#FFE3E3;color:#A51111}
+.clk.big{display:block;font-size:15.5px;padding:10px 12px;border-radius:10px}
+.latetxt{color:#A51111!important;font-weight:650}
+.waitline{margin:6px 0 0;padding:8px 12px;border-radius:10px;background:#FFF3BF;color:#5C3D00;font-weight:650;font-size:14.5px}
+.timeline{list-style:none;padding:0 0 0 14px;margin:6px 0 10px;border-left:3px solid var(--line)}
+.timeline li{position:relative;padding:6px 0 8px 8px}
+.timeline li::before{content:"";position:absolute;left:-22px;top:11px;width:11px;height:11px;border-radius:50%;background:var(--panel);border:3px solid #868E96}
+.timeline li.tl-done::before{border-color:#2B8A3E;background:#2B8A3E}
+.timeline li.tl-comment::before{border-color:#1971C2}
+.timeline li.tl-board::before{border-color:#5F3DC4;background:#5F3DC4}
+.timeline li.empty::before{display:none}
+.timeline time{display:block;font-size:12.5px;color:var(--mute)}
+.timeline p{margin:1px 0 0;white-space:pre-wrap;overflow-wrap:anywhere}
+.tiles{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:12px 0 4px}
+@media (min-width:560px){.tiles{grid-template-columns:repeat(4,minmax(0,1fr))}}
+.tile{display:flex;flex-direction:column;align-items:flex-start;gap:2px;text-align:left;padding:12px;border-radius:12px;border:1px solid var(--line);background:var(--panel);cursor:pointer;min-height:76px}
+.tile b{font-size:24px;line-height:1.1;font-variant-numeric:tabular-nums}
+.tile span{font-size:13px;color:var(--mute);font-weight:600}
+.tile.bad{background:light-dark(#FFF5F5,#3A1D20);border-color:light-dark(#FFC9C9,#7A2E33)}.tile.bad b{color:#C92A2A}
+.tile.warn{background:light-dark(#FFF9DB,#352C10);border-color:light-dark(#FFE066,#7A6420)}.tile.warn b{color:#9C6500}
+.tile.good b{color:#2B8A3E}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
 .report{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--field);border-radius:10px;padding:12px;margin-top:14px;font-size:14.5px;line-height:1.55}
 .pin{width:28px;height:28px;border-radius:50% 50% 50% 0;transform:rotate(-45deg);background:var(--c);border:2.5px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,.4);display:grid;place-items:center}
@@ -189,6 +213,7 @@ textarea{min-height:110px;resize:vertical}
   <button class="btn" id="infoBtn" type="button" aria-label="Info and contacts"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="9.5"/><path d="M12 11v6M12 7.5v.01"/></svg></button>
   <button class="btn" id="listBtn" type="button">Spots <span id="count">0</span></button>
   <button class="btn" id="inboxBtn" type="button" hidden>Inbox <span id="inboxCount">0</span></button>
+  <button class="btn" id="dashBtn" type="button" hidden>Dashboard</button>
   <button class="btn" id="myBtn" type="button" hidden>My reports <span id="myCount">0</span></button>
   <button class="btn menu" id="menuBtn" type="button" aria-label="Menu"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
 </header>

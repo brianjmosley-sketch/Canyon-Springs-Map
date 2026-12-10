@@ -7,6 +7,9 @@ rules_version = '2';
 //   maintenance – maintenance coordinator: can add, edit and finish spots and notes
 //   manager     – same as maintenance, plus can delete anyone's spots and notes and read the activity log
 //   admin       – everything, plus approving people, setting roles and importing Info and scan tags
+//   board       – board member: sees day-to-day work (spots, progress, timelines, section notes, resident reports
+//                 without names or contact) and can comment on work orders and send reports; not crew locations,
+//                 hours, the activity log, scan tags or people
 //   resident    – a verified resident: can send problem reports and see only their own
 //   suspended   – no access
 // Every spot and note records who added it and who last changed it, and those names must match the
@@ -24,7 +27,10 @@ service cloud.firestore {
     function isLead() { return role() in ['admin', 'manager']; }
     function canRead() { return role() in ['admin', 'manager', 'maintenance', 'viewer']; }
     function canWrite() { return role() in ['admin', 'manager', 'maintenance']; }
-    function isResident() { return role() == 'resident'; }
+    function isBoard() { return role() == 'board'; }
+    function canSee() { return canRead() || isBoard(); }
+    // Anyone who can send a resident report (residents, and board members who live here).
+    function isResident() { return role() in ['resident', 'board']; }
     function myName() { return profile().name; }
     function str(v, max) { return v is string && v.size() <= max; }
 
@@ -45,20 +51,33 @@ service cloud.firestore {
           && request.resource.data.kind in ['resident', 'staff']
           && (!('address' in request.resource.data) || str(request.resource.data.address, 120)))
         || (isAdmin()
-          && request.resource.data.role in ['pending', 'viewer', 'maintenance', 'manager', 'admin', 'resident', 'suspended']
+          && request.resource.data.role in ['pending', 'viewer', 'maintenance', 'manager', 'admin', 'board', 'resident', 'suspended']
           && str(request.resource.data.name, 60));
       allow delete: if isAdmin();
     }
 
-    // Info tab and guard scan tags: approved people read, only admins write.
+    // Info tab and guard scan tags: staff read both, board members read Info only, only admins write.
     match /content/{docId} {
-      allow read: if canRead();
+      allow read: if canRead() || (isBoard() && docId == 'info');
       allow write: if isAdmin();
+    }
+
+    // Staff names and roles for the Assign list. Each staff member keeps their own entry; admins manage all.
+    match /directory/{uid} {
+      allow read: if canRead();
+      allow create, update: if isAdmin() || (request.auth.uid == uid && canRead()
+        && request.resource.data.keys().hasOnly(['name', 'role'])
+        && request.resource.data.name == myName() && request.resource.data.role == role());
+      allow delete: if isAdmin();
     }
 
     function spotOk(d) {
       return d.keys().hasOnly(['name', 'note', 'cat', 'done', 'lat', 'lon', 'at', 'updated', 'by', 'byName',
-          'updatedBy', 'updatedByName', 'doneAt', 'doneBy', 'doneByName', 'photos', 'reportId'])
+          'updatedBy', 'updatedByName', 'doneAt', 'doneBy', 'doneByName', 'photos', 'reportId',
+          'priority', 'assignee', 'assigneeName', 'assignedAt', 'assignedByName', 'stage', 'waitReason', 'reportedAt', 'startedAt'])
+        && (!('priority' in d) || d.priority in ['urgent', 'normal', 'low', 'none'])
+        && (!('stage' in d) || d.stage == null || d.stage in ['assigned', 'progress', 'waiting'])
+        && (!('waitReason' in d) || d.waitReason == null || str(d.waitReason, 120))
         && (!('photos' in d) || (d.photos is list && d.photos.size() <= 12))
         && str(d.name, 80) && d.name.size() > 0 && str(d.note, 2000)
         && d.cat in ['note', 'repair', 'irrigation', 'landmark']
@@ -67,19 +86,40 @@ service cloud.firestore {
         && d.updatedBy == request.auth.uid && d.updatedByName == myName();
     }
 
+    // Managers and admins can assign anyone. Maintenance coordinators can take a work order or unassign themselves.
+    function assignOk(before, after) {
+      return after.get('assignee', null) == before.get('assignee', null) || isLead()
+        || after.get('assignee', null) == request.auth.uid
+        || (before.get('assignee', null) == request.auth.uid && after.get('assignee', null) == null);
+    }
+
     match /spots/{id} {
-      allow read: if canRead();
+      allow read: if canSee();
       allow create: if canWrite() && spotOk(request.resource.data)
-        && request.resource.data.by == request.auth.uid && request.resource.data.byName == myName();
+        && request.resource.data.by == request.auth.uid && request.resource.data.byName == myName()
+        && (request.resource.data.get('assignee', null) == null || request.resource.data.assignee == request.auth.uid || isLead());
       allow update: if canWrite() && spotOk(request.resource.data)
         && request.resource.data.by == resource.data.by
         && request.resource.data.byName == resource.data.byName
-        && request.resource.data.at == resource.data.at;
+        && request.resource.data.at == resource.data.at
+        && assignOk(resource.data, request.resource.data);
       allow delete: if (canWrite() && resource.data.by == request.auth.uid) || isLead();
+
+      // Each work order's timeline. Staff log changes and updates; board members can only comment.
+      match /log/{lid} {
+        allow read: if canSee();
+        allow create: if request.resource.data.keys().hasOnly(['kind', 'text', 'by', 'byName', 'role', 'at', 'srv'])
+          && request.resource.data.by == request.auth.uid && request.resource.data.byName == myName()
+          && request.resource.data.role == role() && request.resource.data.srv == request.time
+          && str(request.resource.data.text, 500)
+          && ((canWrite() && request.resource.data.kind in ['created', 'change', 'edit', 'done', 'reopened', 'photo', 'comment'])
+            || (isBoard() && request.resource.data.kind == 'comment'));
+        allow update, delete: if false;
+      }
     }
 
     match /sectionNotes/{id} {
-      allow read: if canRead();
+      allow read: if canSee();
       allow create: if canWrite()
         && request.resource.data.keys().hasOnly(['sec', 'text', 'at', 'by', 'byName'])
         && str(request.resource.data.sec, 40) && str(request.resource.data.text, 2000)
@@ -150,7 +190,7 @@ service cloud.firestore {
     }
 
     match /reports/{id} {
-      allow read: if canRead() || (isResident() && resource.data.uid == request.auth.uid);
+      allow read: if canSee() || (isResident() && resource.data.uid == request.auth.uid);
       allow create: if isResident()
         && request.resource.data.keys().hasOnly(['uid', 'name', 'cat', 'hazard', 'text', 'lat', 'lon', 'photos', 'status',
             'statusNote', 'forwardTo', 'at', 'srv', 'updated', 'updatedByName', 'spotId', 'lastFrom', 'lastMsgAt'])
@@ -191,7 +231,7 @@ service cloud.firestore {
     // Map pins for open reports: category, hazard, status, date and a "me too" count. No names or text,
     // so residents can see what's already reported near them.
     match /reportPins/{id} {
-      allow read: if canRead() || isResident();
+      allow read: if canSee() || isResident();
       allow create: if isResident()
         && request.resource.data.keys().hasOnly(['cat', 'hazard', 'lat', 'lon', 'status', 'open', 'at', 'count'])
         && request.resource.data.status == 'new' && request.resource.data.open == true && request.resource.data.count == 1

@@ -28,16 +28,20 @@ if (['localhost', '127.0.0.1'].includes(location.hostname) && new URLSearchParam
 }
 
 // ---------- roles ----------
-const ROLES = { admin: 'Admin', manager: 'Manager', maintenance: 'Maintenance coordinator', viewer: 'View only', resident: 'Resident', suspended: 'Suspended', pending: 'Waiting for approval' };
-const STAFF_ROLES = ['pending', 'viewer', 'maintenance', 'manager', 'admin', 'suspended'];
-const RESIDENT_ROLES = ['pending', 'resident', 'suspended'];
+const ROLES = { admin: 'Admin', manager: 'Manager', maintenance: 'Maintenance coordinator', viewer: 'View only', board: 'Board member', resident: 'Resident', suspended: 'Suspended', pending: 'Waiting for approval' };
+const STAFF_ROLES = ['pending', 'viewer', 'maintenance', 'manager', 'admin', 'board', 'suspended'];
+const RESIDENT_ROLES = ['pending', 'resident', 'board', 'suspended'];
 let me = null; // { uid, name, email, role }
 const can = {
   read: () => !!me && ['admin', 'manager', 'maintenance', 'viewer'].includes(me.role),
   write: () => !!me && ['admin', 'manager', 'maintenance'].includes(me.role),
   lead: () => !!me && ['admin', 'manager'].includes(me.role),
   admin: () => !!me && me.role === 'admin',
-  resident: () => !!me && me.role === 'resident'
+  resident: () => !!me && me.role === 'resident',
+  // Board members see day-to-day work (map, spots, progress, resident reports without names) but not Lifetime's internal tools.
+  board: () => !!me && me.role === 'board',
+  view: () => can.read() || can.board(),
+  report: () => can.resident() || can.board()
 };
 
 // ---------- map setup ----------
@@ -146,7 +150,7 @@ const sync = { spots: null, pending: false };
 function setSync() {
   const s = $('sync');
   if (me && can.resident()) { s.textContent = me.name + ' · Resident'; return; }
-  if (!me || !can.read()) { s.textContent = 'Field map'; return; }
+  if (!me || !can.view()) { s.textContent = 'Field map'; return; }
   if (!navigator.onLine) s.textContent = 'Offline · changes sync when back online';
   else if (sync.pending) s.textContent = 'Saving…';
   else if (sync.spots === 'cache') s.textContent = 'Connecting…';
@@ -163,7 +167,47 @@ function logActivity(action, kind, ref, label) {
   if (shift && lastFix && Date.now() - lastFix.t < 180000) { a.lat = lastFix.lat; a.lon = lastFix.lon; }
   setDoc(doc(fs, 'activity', rid('a')), a).catch(() => { });
 }
-function saveSpot(s, isNew) {
+// ---------- work orders ----------
+// Every spot with a deadline is a work order: priority sets the targets, someone can be assigned, and it moves
+// through assigned → in progress → waiting on… → done. Two clocks: since it was reported (what residents feel)
+// and since it was assigned (the crew). Each change goes on the spot's own timeline (spots/{id}/log).
+const H = 3600000;
+const PRIORITY = {
+  urgent: { label: 'Urgent (safety)', short: 'Urgent', respond: 4 * H, fix: 24 * H },
+  normal: { label: 'Normal', short: 'Normal', respond: 24 * H, fix: 7 * 24 * H },
+  low: { label: 'Low', short: 'Low', respond: 3 * 24 * H, fix: 30 * 24 * H },
+  none: { label: 'Info only, no deadline', short: 'Info' }
+};
+const WAIT_REASONS = ['Parts or materials', 'A vendor or contractor', 'The homeowner', 'Weather', 'A board decision', 'Management approval', 'Something else'];
+const WO_FIELDS = ['priority', 'assignee', 'assigneeName', 'assignedAt', 'assignedByName', 'stage', 'waitReason', 'reportedAt', 'startedAt'];
+const defaultPriority = (cat) => (cat === 'repair' || cat === 'irrigation' ? 'normal' : 'none');
+const prOf = (x) => x.priority || defaultPriority(x.cat);
+const span = (ms) => {
+  const m = Math.max(0, Math.round(Math.abs(ms) / 60000));
+  if (m < 60) return m + ' min';
+  const h = Math.floor(m / 60); if (h < 48) return h + 'h' + (h < 10 && m % 60 ? ' ' + (m % 60) + 'm' : '');
+  const d = Math.floor(h / 24); return d + 'd' + (h % 24 ? ' ' + (h % 24) + 'h' : '');
+};
+function clockOf(x, now = Date.now()) {
+  const p = PRIORITY[prOf(x)]; if (!p || !p.fix) return null;
+  const start = x.reportedAt || x.at, end = x.done ? (x.doneAt || x.updated || now) : now;
+  const age = end - start, frac = age / p.fix;
+  const level = frac >= 1 ? 'late' : frac >= 0.75 && !x.done ? 'soon' : 'ok';
+  const respLate = ((x.assignedAt || (x.done ? end : now)) - start) > p.respond;
+  return { p, start, age, left: p.fix - age, level, respLate };
+}
+function logWO(id, kind, text) {
+  if (!can.write() && !can.board()) return;
+  setDoc(doc(fs, 'spots', id, 'log', rid('l')), { kind, text: String(text || '').slice(0, 500), by: me.uid, byName: me.name, role: me.role, at: Date.now(), srv: serverTimestamp() }).catch((e) => toast(errText(e)));
+}
+function updateWO(id, changes, text) {
+  const s = spots.get(id); if (!s) return;
+  saveSpot({ ...s, ...changes }, false, { log: ['change', text] });
+  openDetail(id);
+}
+let directory = new Map(); // staff uid -> { name, role }, for the Assign list
+
+function saveSpot(s, isNew, opts = {}) {
   const prev = spots.get(s.id);
   const now = Date.now();
   const doneNow = !!s.done && !(prev && prev.done);
@@ -178,10 +222,20 @@ function saveSpot(s, isNew) {
     photos: (prev && prev.photos) || [],
     reportId: s.reportId || (prev && prev.reportId) || null
   };
+  for (const k of WO_FIELDS) data[k] = s[k] !== undefined ? s[k] : prev && prev[k] !== undefined ? prev[k] : null;
+  if (!data.priority) data.priority = defaultPriority(data.cat);
+  const reopened = !!(prev && prev.done && !s.done);
+  if (data.done) { data.stage = null; data.waitReason = null; }
+  else if (reopened) data.stage = data.assignee ? 'assigned' : null;
   spots.set(s.id, { id: s.id, ...data }); render();
   setDoc(doc(fs, 'spots', s.id), data).catch((e) => toast(errText(e)));
-  const action = isNew ? 'added' : doneNow ? 'marked done' : (prev && prev.done && !s.done) ? 'reopened' : 'edited';
+  const action = isNew ? 'added' : doneNow ? 'marked done' : reopened ? 'reopened' : opts.log ? opts.log[1] : 'edited';
   logActivity(action, 'spot', s.id, s.name);
+  if (isNew) logWO(s.id, 'created', data.reportId ? 'Created from a resident report' : 'Added');
+  else if (doneNow) logWO(s.id, 'done', 'Marked done');
+  else if (reopened) logWO(s.id, 'reopened', 'Reopened');
+  else if (opts.log) logWO(s.id, opts.log[0], opts.log[1]);
+  else if (prev && (prev.name !== data.name || prev.note !== data.note || prev.cat !== data.cat || prev.lat !== data.lat || prev.priority !== data.priority)) logWO(s.id, 'edit', 'Edited the details' + (prev.priority !== data.priority ? ' · priority ' + PRIORITY[data.priority].short.toLowerCase() : ''));
   // A spot made from a resident report closes that report when it's marked done.
   const r = data.reportId && reports.get(data.reportId);
   if (doneNow && r && OPEN.includes(r.status)) setReportStatus(r, 'fixed', '', '');
@@ -257,7 +311,7 @@ async function uploadPhotos(itemId, fileList, kind = 'spots') {
       const url = await getDownloadURL(r);
       const p = { id, path, url, w, h, at: Date.now(), by: me.uid, byName: me.name };
       await updateDoc(doc(fs, kind, itemId), { photos: arrayUnion(p), ...K.stamp() });
-      if (kind === 'spots') logActivity('added photo', 'spot', itemId, (spots.get(itemId) || {}).name);
+      if (kind === 'spots') { logActivity('added photo', 'spot', itemId, (spots.get(itemId) || {}).name); logWO(itemId, 'photo', 'Added a photo'); }
       else markSeen(itemId);
     } catch (e) { job.failed++; toast(photoErr(e)); }
     job.done++; if (photoBox && photoBox.id === itemId) photoBox.redraw();
@@ -322,8 +376,8 @@ function photoSection(item, kind = 'spots') {
 
 // ---------- pins ----------
 function icon(s) {
-  const c = (CATS[s.cat] || CATS.note).c;
-  return L.divIcon({ className: '', html: '<div class="pin' + (s.done ? ' done' : '') + (selected === s.id ? ' sel' : '') + '" style="--c:' + c + '"><i></i></div>', iconSize: [28, 28], iconAnchor: [14, 34] });
+  const c = (CATS[s.cat] || CATS.note).c, k = !s.done && s.at ? clockOf(s) : null;
+  return L.divIcon({ className: '', html: '<div class="pin' + (s.done ? ' done' : '') + (k && k.level === 'late' ? ' late' : '') + (selected === s.id ? ' sel' : '') + '" style="--c:' + c + '"><i></i></div>', iconSize: [28, 28], iconAnchor: [14, 34] });
 }
 function render() {
   layer.clearLayers();
@@ -354,7 +408,7 @@ const secLayer = L.layerGroup().addTo(map);
 const secPolys = {};
 for (const [sec, rings] of Object.entries(ZONES)) {
   const poly = L.polygon(rings, { color: SEC_COLORS[sec], weight: 0, opacity: 0, fillColor: SEC_COLORS[sec], fillOpacity: 0, bubblingMouseEvents: false });
-  poly.on('click', (e) => { if (placing) placeAt(e.latlng); else if (can.read()) openSection(sec); });
+  poly.on('click', (e) => { if (placing) placeAt(e.latlng); else if (can.view()) openSection(sec); });
   poly.addTo(secLayer); secPolys[sec] = poly;
 }
 function highlightSec() {
@@ -524,20 +578,21 @@ function applyWrite() {
   const res = can.resident();
   document.body.classList.toggle('is-resident', res);
   $('addBtn').hidden = !can.write() || placing;
-  $('reportBtn').hidden = !res || placing;
+  $('reportBtn').hidden = !can.report() || placing;
   $('infoBtn').hidden = $('listBtn').hidden = res;
   $('inboxBtn').hidden = !can.read();
+  $('dashBtn').hidden = !can.board();
   $('myBtn').hidden = !res;
 }
 function startPlacing() {
   closeSheet(); placing = true;
-  $('bannerText').textContent = can.resident() ? 'Tap the map where the problem is' : 'Tap the map where the spot is';
+  $('bannerText').textContent = can.write() ? 'Tap the map where the spot is' : 'Tap the map where the problem is';
   $('banner').hidden = false; $('stage').classList.add('placing'); applyWrite();
 }
 function stopPlacing() { placing = false; $('banner').hidden = true; $('stage').classList.remove('placing'); applyWrite(); }
 function placeAt(ll) {
   stopPlacing();
-  if (can.resident()) { openReportForm(ll.lat, ll.lng); return; }
+  if (!can.write() && can.report()) { openReportForm(ll.lat, ll.lng); return; }
   openForm({ id: rid('s'), name: '', note: '', cat: 'note', done: false, lat: ll.lat, lon: ll.lng }, true);
 }
 map.on('click', (e) => { if (placing) placeAt(e.latlng); });
@@ -587,7 +642,10 @@ function openForm(s, isNew) {
   temp.on('drag', (e) => { const p = e.target.getLatLng(); editing.lat = p.lat; editing.lon = p.lng; whereLine.textContent = where(p.lat, p.lng); });
   const name = el('input', { type: 'text', id: 'f-name', value: s.name, placeholder: 'e.g. Broken sprinkler head', maxLength: 80, required: true, autocomplete: 'off' });
   const cat = el('select', { id: 'f-cat' }, Object.entries(CATS).map(([k, v]) => el('option', { value: k, selected: k === s.cat }, v.label)));
-  cat.addEventListener('change', () => { editing.cat = cat.value; temp.setIcon(icon(editing)); });
+  const pri = el('select', { id: 'f-pri' }, Object.entries(PRIORITY).map(([k, v]) => el('option', { value: k, selected: k === prOf(s) }, v.label + (v.fix ? ' · fix within ' + span(v.fix) : ''))));
+  let priTouched = false;
+  pri.addEventListener('change', () => { priTouched = true; });
+  cat.addEventListener('change', () => { editing.cat = cat.value; temp.setIcon(icon(editing)); if (isNew && !priTouched) pri.value = defaultPriority(cat.value); });
   const note = el('textarea', { id: 'f-note', value: s.note || '', placeholder: 'What you saw, what it needs, who to call…', maxLength: 2000 });
   const done = el('input', { type: 'checkbox', id: 'f-done', checked: !!s.done });
   const picked = el('p', { className: 'meta', style: 'margin:6px 0 0' });
@@ -598,7 +656,7 @@ function openForm(s, isNew) {
     onsubmit: (ev) => {
       ev.preventDefault();
       const n = name.value.trim(); if (!n) { name.focus(); toast('Give the spot a short name.'); return; }
-      const out = { ...editing, name: n, note: note.value.trim(), cat: cat.value, done: done.checked };
+      const out = { ...editing, name: n, note: note.value.trim(), cat: cat.value, priority: pri.value, done: done.checked };
       const files = [...photosIn.files];
       saveSpot(out, isNew);
       closeSheet(); openDetail(out.id); toast(isNew ? 'Spot saved.' : 'Changes saved.');
@@ -607,6 +665,7 @@ function openForm(s, isNew) {
   },
     el('label', { htmlFor: 'f-name' }, 'Name'), name,
     el('label', { htmlFor: 'f-cat' }, 'Type'), cat,
+    el('label', { htmlFor: 'f-pri' }, 'Priority'), pri,
     el('label', { htmlFor: 'f-note' }, 'Notes'), note,
     el('label', { className: 'check', htmlFor: 'f-done' }, done, 'Done / fixed'),
     el('div', { className: 'row', style: 'margin-top:8px' }, el('button', { className: 'btn', type: 'button', onclick: () => photosIn.click() },
@@ -635,6 +694,7 @@ function openDetail(id) {
   const toggleDone = can.write() ? el('button', { className: 'btn', type: 'button', onclick: () => {
     saveSpot({ ...s, done: !s.done }, false); openDetail(id); toast(s.done ? 'Reopened.' : 'Marked done.');
   } }, s.done ? 'Reopen' : 'Mark done') : null;
+  const tl = el('div', {});
   const who = [
     s.byName ? 'Added by ' + s.byName + ' · ' + when(s.at) : 'Added ' + when(s.at),
     s.done && s.doneByName ? 'Done by ' + s.doneByName + (s.doneAt ? ' · ' + when(s.doneAt) : '') : null,
@@ -645,42 +705,135 @@ function openDetail(id) {
     el('h2', {}, s.name),
     el('p', { className: 'meta' }, where(s.lat, s.lon)),
     s.note ? el('div', { className: 'note' }, s.note) : null,
+    woSection(s),
     photoSection(s),
     el('p', { className: 'who' }, who.map((w, i) => [i ? el('br') : null, w])),
     el('div', { className: 'row' },
       el('button', { className: 'btn pri', type: 'button', onclick: () => share(text, s.name) }, 'Share'),
       el('a', { className: 'btn', href: gmapsLL(s.lat, s.lon), target: '_blank', rel: 'noopener' }, 'Open in Maps')),
-    can.write() ? el('div', { className: 'row' }, toggleDone, el('button', { className: 'btn', type: 'button', onclick: () => { closeSheet(); openForm(s, false); } }, 'Edit or move'), del) : null);
+    can.write() ? el('div', { className: 'row' }, toggleDone, el('button', { className: 'btn', type: 'button', onclick: () => { closeSheet(); openForm(s, false); } }, 'Edit or move'), del) : null,
+    tl);
+  tl.append(timelineSection(s)); // after showSheet, which clears the previous sheet's listener
   focus(s.lat, s.lon);
 }
+function woSection(s) {
+  const c = clockOf(s), now = Date.now(), box = el('div', { className: 'wo' });
+  const pr = PRIORITY[prOf(s)];
+  const lines = [];
+  if (c) {
+    const txt = s.done
+      ? 'Fixed in ' + span(c.age) + (c.level === 'late' ? ', past the ' + span(c.p.fix) + ' target' : ', within the ' + span(c.p.fix) + ' target')
+      : c.level === 'late' ? 'Overdue by ' + span(-c.left) + ' (target ' + span(c.p.fix) + ')' : span(c.left) + ' left to fix (target ' + span(c.p.fix) + ')';
+    lines.push(el('div', { className: 'clk big ' + c.level }, txt));
+    lines.push(el('p', { className: 'meta', style: 'margin:6px 0 0' }, pr.short + ' priority · ' + (s.done ? 'was open ' : 'open ') + span(c.age) + (s.reportedAt ? ', since a resident reported it' : ', since it was added')));
+  } else lines.push(el('p', { className: 'meta', style: 'margin:0' }, 'Info only, no deadline.'));
+  if (s.assignee) lines.push(el('p', { className: 'meta', style: 'margin:4px 0 0' }, 'Assigned to ' + s.assigneeName + ' · ' + span(now - s.assignedAt) + ' ago' + (s.assignedByName && s.assignedByName !== s.assigneeName ? ' by ' + s.assignedByName : '')));
+  else if (c && !s.done) lines.push(el('p', { className: 'meta' + (c.respLate ? ' latetxt' : ''), style: 'margin:4px 0 0' }, 'Not assigned yet' + (c.respLate ? ', past the ' + span(c.p.respond) + ' response target' : ' · assign within ' + span(c.p.respond))));
+  if (!s.done && s.stage === 'progress') lines.push(el('p', { className: 'meta', style: 'margin:4px 0 0' }, 'In progress' + (s.startedAt ? ' since ' + when(s.startedAt) : '')));
+  if (!s.done && s.stage === 'waiting') lines.push(el('p', { className: 'waitline' }, 'Waiting on ' + (s.waitReason || 'something').toLowerCase()));
+  fill(box, el('h3', { style: 'margin-top:14px' }, 'Work order'), lines);
+  if (!can.write() || s.done) return box;
+  // Controls: assign (managers pick anyone; maintenance can take it), stage, priority.
+  const ctl = el('div', { className: 'row', style: 'margin-top:10px' });
+  const writers = [...directory.entries()].filter(([, d]) => ['maintenance', 'manager', 'admin'].includes(d.role)).sort((a, b) => a[1].name.localeCompare(b[1].name));
+  const assignTo = (uid) => {
+    if (!uid) { updateWO(s.id, { assignee: null, assigneeName: null, assignedAt: null, assignedByName: null, stage: null }, 'Unassigned'); toast('Unassigned.'); return; }
+    const name = uid === me.uid ? me.name : (directory.get(uid) || {}).name || 'someone';
+    updateWO(s.id, { assignee: uid, assigneeName: name, assignedAt: Date.now(), assignedByName: me.name, stage: 'assigned', waitReason: null }, 'Assigned to ' + name);
+    toast('Assigned to ' + name + '.');
+  };
+  if (can.lead()) {
+    const opts = writers.some(([u]) => u === me.uid) ? writers : [[me.uid, { name: me.name }], ...writers];
+    const sel = el('select', { 'aria-label': 'Assign to', style: 'flex:1 1 160px' }, el('option', { value: '' }, s.assignee ? 'Unassign' : 'Assign to…'),
+      opts.map(([u, d]) => el('option', { value: u, selected: u === s.assignee }, d.name + (u === me.uid ? ' (me)' : ''))));
+    sel.addEventListener('change', () => { if (sel.value !== (s.assignee || '')) assignTo(sel.value); });
+    ctl.append(sel);
+  } else if (s.assignee !== me.uid) ctl.append(el('button', { className: 'btn', type: 'button', onclick: () => assignTo(me.uid) }, s.assignee ? 'Take it over' : 'Take it'));
+  else ctl.append(el('button', { className: 'btn', type: 'button', onclick: () => assignTo(null) }, 'Unassign me'));
+  if (s.assignee && s.stage !== 'progress') ctl.append(el('button', { className: 'btn ok', type: 'button', onclick: () => { updateWO(s.id, { stage: 'progress', startedAt: s.startedAt || Date.now(), waitReason: null }, s.stage === 'waiting' ? 'Resumed work' : 'Started work'); toast(s.stage === 'waiting' ? 'Back in progress.' : 'Started.'); } }, s.stage === 'waiting' ? 'Resume' : 'Start work'));
+  const waitBox = el('div', {});
+  if (s.stage !== 'waiting') ctl.append(el('button', { className: 'btn', type: 'button', onclick: () => {
+    const reason = el('select', { id: 'w-reason' }, WAIT_REASONS.map((r) => el('option', { value: r }, r)));
+    const detail = el('input', { type: 'text', id: 'w-detail', maxLength: 80, placeholder: 'Optional detail, e.g. pump motor ordered, ETA Friday' });
+    fill(waitBox, el('div', { className: 'nearby' }, el('label', { htmlFor: 'w-reason', style: 'margin-top:0' }, 'Waiting on'), reason,
+      el('label', { htmlFor: 'w-detail' }, 'Detail'), detail,
+      el('div', { className: 'row' }, el('button', { className: 'btn', type: 'button', onclick: () => fill(waitBox) }, 'Cancel'),
+        el('button', { className: 'btn pri', type: 'button', onclick: () => {
+          const why = reason.value + (detail.value.trim() ? ': ' + detail.value.trim() : '');
+          updateWO(s.id, { stage: 'waiting', waitReason: why.slice(0, 120) }, 'Waiting on ' + why.toLowerCase()); toast('Marked waiting.');
+        } }, 'Save'))));
+    reason.focus();
+  } }, 'Waiting on…'));
+  box.append(ctl, waitBox);
+  return box;
+}
+function timelineSection(s) {
+  const ul = el('ul', { className: 'timeline' }, el('li', { className: 'empty' }, 'Loading…'));
+  const base = [{ kind: 'created', text: 'Added', byName: s.byName, at: s.at, synth: true }];
+  msgUnsub = onSnapshot(query(collection(fs, 'spots', s.id, 'log'), orderBy('at')), (snap) => {
+    const log = snap.docs.map((d) => d.data());
+    const rows = (log.some((x) => x.kind === 'created') ? [] : base).concat(log);
+    if (s.done && !log.some((x) => x.kind === 'done')) rows.push({ kind: 'done', text: 'Marked done', byName: s.doneByName, at: s.doneAt || s.updated, synth: true });
+    fill(ul, rows.map((x) => el('li', { className: 'tl-' + x.kind + (x.role === 'board' ? ' tl-board' : '') },
+      el('time', {}, (x.byName || '') + (x.role === 'board' ? ' (board)' : '') + ' · ' + when(x.at)),
+      el('p', {}, x.text))));
+  }, () => fill(ul, base.map((x) => el('li', {}, el('time', {}, (x.byName || '') + ' · ' + when(x.at)), el('p', {}, x.text)))));
+  const canPost = can.write() || can.board();
+  const box = el('div', {}, el('h3', {}, 'Timeline'), ul);
+  if (canPost) {
+    const ta = el('textarea', { id: 'c-text', maxLength: 500, style: 'min-height:64px', placeholder: can.board() ? 'Ask a question or give direction…' : 'Add an update: what you did, what is next…' });
+    const post = (text) => { if (!text) { ta.focus(); return; } logWO(s.id, 'comment', text); ta.value = ''; toast('Posted.'); };
+    const boardAsk = can.board() && !s.done && s.stage === 'waiting' && /board/i.test(s.waitReason || '');
+    box.append(...[el('label', { htmlFor: 'c-text', className: 'sr' }, 'Update'), ta,
+      boardAsk ? el('div', { className: 'row', style: 'margin-top:8px' },
+        ['Approved, go ahead', 'Not approved', 'Need more info'].map((t) => el('button', { className: 'btn', type: 'button', onclick: () => post('Board: ' + t) }, t))) : null,
+      el('div', { className: 'row', style: 'margin-top:8px' }, el('button', { className: 'btn pri', type: 'button', onclick: () => post(ta.value.trim()) }, can.board() ? 'Post to the timeline' : 'Post update'))].filter(Boolean));
+  }
+  return box;
+}
 
-function openList() {
-  let filter = 'open';
+function clockChip(x) {
+  const c = clockOf(x); if (!c) return null;
+  const t = x.done ? 'fixed in ' + span(c.age) : c.level === 'late' ? span(-c.left) + ' late' : span(c.left) + ' left';
+  return el('span', { className: 'clk ' + c.level }, t);
+}
+function openList(initial) {
+  let filter = initial || 'open';
+  const F = { open: 'Open', mine: 'Mine', late: 'Late', done: 'Done' };
+  const keys = can.write() ? ['open', 'mine', 'late', 'done'] : ['open', 'late', 'done'];
   const q = el('input', { type: 'search', placeholder: 'Search spots, names or scan tags', 'aria-label': 'Search spots or scan tags' });
   const ul = el('ul', { className: 'list' });
-  const segs = ['open', 'done', 'all'].map((f) => el('button', { className: 'btn', type: 'button', 'aria-pressed': String(f === filter), onclick: () => { filter = f; segs.forEach((b, i) => b.setAttribute('aria-pressed', String(['open', 'done', 'all'][i] === f))); draw(); } }, { open: 'Open', done: 'Done', all: 'All' }[f]));
+  const segs = keys.map((f) => el('button', { className: 'btn', type: 'button', 'aria-pressed': String(f === filter), onclick: () => { filter = f; segs.forEach((b, i) => b.setAttribute('aria-pressed', String(keys[i] === f))); draw(); } }, F[f]));
+  const rank = (x) => { const c = clockOf(x); return c ? (c.level === 'late' ? 0 : c.level === 'soon' ? 1 : 2) + (prOf(x) === 'urgent' ? -0.5 : 0) : 3; };
   const draw = () => {
     const t = q.value.trim().toLowerCase();
-    const all = [...spots.values()].sort((a, b) => (b.updated || b.at) - (a.updated || a.at));
-    const rows = all.filter((s) => (filter === 'all' || (filter === 'done') === !!s.done) && (!t || [s.name, s.note, s.byName, s.updatedByName].join(' ').toLowerCase().includes(t)));
-    ul.replaceChildren(...rows.map((s) => el('li', {}, el('button', { type: 'button', onclick: () => openDetail(s.id) },
-      el('span', { className: 'dot', style: '--c:' + (s.done ? '#7A8088' : (CATS[s.cat] || CATS.note).c) }),
-      el('span', { className: 'nm' }, s.name + (s.done ? ' (done)' : '')),
-      el('span', { className: 'sub' }, where(s.lat, s.lon)),
-      el('span', { className: 'sub' }, (s.byName || '') + ' · ' + when(s.updated || s.at) + ((s.photos || []).length ? ' · 📷 ' + s.photos.length : ''))))));
-    if (t) for (const tg of TAGS.filter((x) => String(x.n) === t || (x.addr + ' ' + x.sec + ' ' + x.obj).toLowerCase().includes(t)))
+    const pass = (x) => filter === 'done' ? x.done : x.done ? false
+      : filter === 'mine' ? x.assignee === me.uid : filter === 'late' ? (clockOf(x) || {}).level === 'late' : true;
+    let rows = [...spots.values()].filter((x) => pass(x) && (!t || [x.name, x.note, x.byName, x.updatedByName, x.assigneeName].join(' ').toLowerCase().includes(t)));
+    rows = filter === 'done' ? rows.sort((a, b) => (b.doneAt || b.updated) - (a.doneAt || a.updated)) : rows.sort((a, b) => rank(a) - rank(b) || (b.updated || b.at) - (a.updated || a.at));
+    fill(ul, rows.map((x) => el('li', {}, el('button', { type: 'button', onclick: () => openDetail(x.id) },
+      el('span', { className: 'dot', style: '--c:' + (x.done ? '#7A8088' : (CATS[x.cat] || CATS.note).c) }),
+      el('span', { className: 'nm' }, x.name + (x.done ? ' (done)' : ''), prOf(x) === 'urgent' && !x.done ? el('span', { className: 'badge red' }, 'Urgent') : null),
+      el('span', { className: 'sub' }, where(x.lat, x.lon)),
+      el('span', { className: 'sub' }, clockChip(x), clockOf(x) ? ' ' : null,
+        x.done ? (x.doneByName ? 'Done by ' + x.doneByName : 'Done') : x.assignee ? (x.stage === 'waiting' ? 'Waiting · ' : x.stage === 'progress' ? 'In progress · ' : '') + x.assigneeName : clockOf(x) ? 'Unassigned' : (x.byName || ''),
+        ((x.photos || []).length ? ' · 📷 ' + x.photos.length : ''))))));
+    if (t && TAGS.length) for (const tg of TAGS.filter((x) => String(x.n) === t || (x.addr + ' ' + x.sec + ' ' + x.obj).toLowerCase().includes(t)))
       ul.append(el('li', {}, el('button', { type: 'button', onclick: () => openTag(tg.n) },
         el('span', { className: 'dot', style: '--c:#1F3A5F' }),
         el('span', { className: 'nm' }, 'Scan tag ' + tg.n + ' · ' + tg.addr),
         el('span', { className: 'sub' }, tg.obj + ' · ' + tg.sec + ' · grid ' + grid(tg.lat, tg.lon)))));
-    if (!ul.children.length) ul.replaceChildren(el('li', { className: 'empty' }, t ? 'Nothing matches that search.' : filter === 'done' ? 'No finished spots yet.' : can.write() ? 'No open spots. Tap Add spot, then tap the map.' : 'No open spots.'));
+    if (!ul.children.length) fill(ul, el('li', { className: 'empty' }, t ? 'Nothing matches that search.' : { done: 'No finished spots yet.', mine: 'Nothing assigned to you right now.', late: 'Nothing is overdue. Nice.', open: can.write() ? 'No open spots. Tap Add spot, then tap the map.' : 'No open spots.' }[filter]));
   };
   q.addEventListener('input', draw);
-  const t0 = dayStart(Date.now());
-  const today = [...spots.values()].filter((x) => (x.updated || x.at) >= t0).length;
-  showSheet('list', closeBtn(), el('h2', {}, 'Spots'),
-    el('p', { className: 'meta' }, spots.size + ' saved · ' + today + ' added or changed today', el('br'), 'Tap any section on the map to add notes for it. Type a tag number or street to find a scan tag.'),
-    can.write() ? el('div', { className: 'row', style: 'margin-top:0' }, el('button', { className: 'btn', type: 'button', onclick: () => openReport() }, 'Daily report')) : null,
+  const open = [...spots.values()].filter((x) => !x.done), late = open.filter((x) => (clockOf(x) || {}).level === 'late').length;
+  const mine = open.filter((x) => x.assignee === me.uid).length;
+  showSheet('list', closeBtn(), el('h2', {}, 'Spots & work orders'),
+    el('p', { className: 'meta' }, open.length + ' open' + (late ? ' · ' + late + ' overdue' : '') + (can.write() && mine ? ' · ' + mine + ' assigned to you' : ''), el('br'),
+      can.write() ? 'Tap a section on the map to add notes for it.' : 'Tap any spot for its progress and timeline.'),
+    el('div', { className: 'row', style: 'margin-top:0' },
+      el('button', { className: 'btn', type: 'button', onclick: openDash }, 'Dashboard'),
+      can.write() ? el('button', { className: 'btn', type: 'button', onclick: () => openReport() }, 'Daily report') : null),
     el('div', { className: 'seg' }, segs), q, ul);
   openList.redraw = draw; draw();
 }
@@ -1002,7 +1155,7 @@ const needsStaff = (r) => r.status === 'new' || (OPEN.includes(r.status) && r.la
 const unreadRes = (r) => (r.updated || r.at) > (seen[r.id] || r.at);
 function updateBadges() {
   if (can.read()) $('inboxCount').textContent = [...reports.values()].filter(needsStaff).length;
-  if (can.resident()) $('myCount').textContent = [...reports.values()].filter(unreadRes).length || [...reports.values()].filter((r) => OPEN.includes(r.status)).length;
+  if (can.resident() && !can.board()) $('myCount').textContent = [...reports.values()].filter(unreadRes).length || [...reports.values()].filter((r) => OPEN.includes(r.status)).length;
 }
 function rptIcon(r, color) {
   const sel = selReport === r.id;
@@ -1014,7 +1167,7 @@ function drawReports() {
   const recent = Date.now() - 14 * DAY;
   for (const r of reports.values()) {
     const open = OPEN.includes(r.status);
-    if (can.read() ? !open : !(open || (r.updated || r.at) > recent)) continue;
+    if (can.view() ? !open : !(open || (r.updated || r.at) > recent)) continue;
     const color = !open ? RSTATUS[r.status].c : r.hazard ? '#C92A2A' : r.status === 'scheduled' ? '#1971C2' : '#E67700';
     L.marker([r.lat, r.lon], { icon: rptIcon(r, color), title: rcat(r).label + (r.hazard ? ', safety hazard' : ''), keyboard: true, zIndexOffset: r.hazard ? 1300 : 1200 })
       .on('click', () => { if (placing) placeAt(L.latLng(r.lat, r.lon)); else openReportDetail(r.id); }).addTo(rptLayer);
@@ -1087,7 +1240,7 @@ function openReportForm(lat, lon) {
       el('b', {}, 'Already reported near here'),
       el('p', { className: 'meta', style: 'margin:2px 0 6px' }, 'If one of these is your problem, tap Me too instead of sending a new report.'),
       list.map((p) => {
-        const mine = reports.has(p.id);
+        const mine = (reports.get(p.id) || {}).uid === me.uid;
         const btn = el('button', { className: 'btn', type: 'button', disabled: mine || metooDone.has(p.id), onclick: () => meToo(p.id, btn) }, mine ? 'Yours' : metooDone.has(p.id) ? 'Added ✓' : 'Me too');
         return el('div', { className: 'nearrow' }, el('div', {}, el('span', { className: 'nm' }, (RCATS[p.cat] || RCATS.other).label + (p.hazard ? ' · hazard' : '')),
           el('span', { className: 'sub' }, RSTATUS[p.status].res + ' · ' + when(p.at) + (p.count > 1 ? ' · ' + p.count + ' people' : ''))), btn);
@@ -1142,9 +1295,9 @@ function statusSteps(r) {
 function openReportDetail(id) {
   const r0 = reports.get(id); if (!r0) return;
   clearSelection(); selReport = id; drawReports(); render();
-  const staff = can.read();
+  const staff = can.read(), board = can.board() && !staff;
   if (staff && can.write() && r0.status === 'new') setReportStatus(r0, 'received', '', '');
-  if (!staff) markSeen(id);
+  if (!staff && !board) markSeen(id);
   const top = el('div', {}), actions = el('div', {}), contact = el('div', {});
   const thread = el('ul', { className: 'thread' }, el('li', { className: 'empty' }, 'Loading messages…'));
   const redraw = () => {
@@ -1154,16 +1307,17 @@ function openReportDetail(id) {
       : r.statusNote ? r.statusNote : null;
     const pin = pins.get(id);
     fill(top,
-      el('span', { className: 'chip', style: '--c:' + st.c }, el('b'), staff ? st.staff : st.res),
+      el('span', { className: 'chip', style: '--c:' + st.c }, el('b'), staff || board ? st.staff : st.res),
       r.hazard ? el('span', { className: 'badge red', style: 'margin-left:6px' }, 'Safety hazard') : null,
       el('h2', {}, rcat(r).label),
       el('p', { className: 'meta' }, where(r.lat, r.lon)),
-      staff ? null : statusSteps(r),
+      staff || board ? null : statusSteps(r),
       resolvedNote ? el('div', { className: 'note statusnote' }, resolvedNote) : null,
       el('div', { className: 'note' }, r.text),
-      el('p', { className: 'who' }, (staff ? 'Reported by ' + r.name : 'You reported this') + ' · ' + when(r.at),
+      el('p', { className: 'who' }, (staff ? 'Reported by ' + r.name : board ? 'Reported by a resident' : 'You reported this') + ' · ' + when(r.at),
         pin && pin.count > 1 ? [el('br'), (pin.count - 1) + (pin.count === 2 ? ' neighbor also said ' : ' neighbors also said ') + '"me too"'] : null,
-        staff && r.updatedByName ? [el('br'), 'Last updated by ' + r.updatedByName + ' · ' + when(r.updated)] : null));
+        (staff || board) && r.updatedByName ? [el('br'), 'Last updated by ' + r.updatedByName + ' · ' + when(r.updated)] : null,
+        (staff || board) && r.spotId && spots.get(r.spotId) ? [el('br'), el('a', { href: '#', onclick: (e) => { e.preventDefault(); openDetail(r.spotId); } }, 'Open the crew work order')] : null));
     const key = r.status + '|' + (r.spotId || '');
     if (staff && can.write() && actions.dataset.k !== key) { actions.dataset.k = key; fill(actions, statusActions(r)); }
   };
@@ -1181,14 +1335,14 @@ function openReportDetail(id) {
     try { await sendMessage(reports.get(id) || r0, t); msg.value = ''; } catch (e) { toast(errText(e)); }
     sendBtn.disabled = false;
   } }, staff ? 'Send reply' : 'Send message');
-  const canMsg = staff ? can.write() : true;
+  const canMsg = board ? false : staff ? can.write() : true;
   showSheet('rdetail', closeBtn(), top,
     photoSection(r0, 'reports'), contact, actions,
-    el('h3', {}, staff ? 'Messages with the resident' : 'Messages with management'), thread,
+    board ? null : [el('h3', {}, staff ? 'Messages with the resident' : 'Messages with management'), thread],
     canMsg ? [el('label', { htmlFor: 'm-text', className: 'sr' }, 'Message'), msg, el('div', { className: 'row', style: 'margin-top:8px' }, sendBtn)] : null,
     el('div', { className: 'row' }, el('a', { className: 'btn', href: gmapsLL(r0.lat, r0.lon), target: '_blank', rel: 'noopener' }, 'Open in Maps')));
   openReportDetail.redraw = redraw;
-  msgUnsub = onSnapshot(query(collection(fs, 'reports', id, 'messages'), orderBy('at')), (snap) => {
+  if (!board) msgUnsub = onSnapshot(query(collection(fs, 'reports', id, 'messages'), orderBy('at')), (snap) => {
     const ms = snap.docs.map((d) => d.data());
     fill(thread, ms.length ? ms.map((m) => el('li', { className: m.from === 'staff' ? 'staff' : 'res' },
       el('time', {}, (m.from === 'staff' ? (staff ? m.name + ' (staff)' : 'Canyon Springs management') : (staff ? m.name : 'You')) + ' · ' + when(m.at)),
@@ -1251,13 +1405,13 @@ function openInbox() {
         el('span', { className: 'dot', style: '--c:' + (r.hazard && OPEN.includes(r.status) ? '#C92A2A' : RSTATUS[r.status].c) }),
         el('span', { className: 'nm' }, rcat(r).label,
           r.hazard ? el('span', { className: 'badge red' }, 'Hazard') : null,
-          needsStaff(r) ? el('span', { className: 'badge' }, r.status === 'new' ? 'New' : 'Reply') : null),
+          can.read() && needsStaff(r) ? el('span', { className: 'badge' }, r.status === 'new' ? 'New' : 'Reply') : null),
         el('span', { className: 'sub' }, clip(r.text, 90)),
-        el('span', { className: 'sub' }, RSTATUS[r.status].staff + ' · ' + place(r.lat, r.lon) + ' · ' + r.name + ' · ' + when(r.at) + (pin && pin.count > 1 ? ' · +' + (pin.count - 1) : ''))));
+        el('span', { className: 'sub' }, RSTATUS[r.status].staff + ' · ' + place(r.lat, r.lon) + (can.read() ? ' · ' + r.name : '') + ' · ' + when(r.at) + (pin && pin.count > 1 ? ' · +' + (pin.count - 1) : ''))));
     }) : el('li', { className: 'empty' }, filter === 'open' ? 'No open reports from residents.' : 'Nothing resolved yet.'));
   };
   showSheet('inbox', closeBtn(), el('h2', {}, 'Resident reports'),
-    el('p', { className: 'meta' }, 'From verified residents. Opening a new report marks it received, and the resident sees that.'),
+    el('p', { className: 'meta' }, can.read() ? 'From verified residents. Opening a new report marks it received, and the resident sees that.' : 'From verified residents. Names and contact details stay with management.'),
     el('div', { className: 'seg' }, segs), ul);
   openInbox.redraw = draw; draw();
 }
@@ -1287,9 +1441,83 @@ function openResMenu() {
     el('div', { className: 'row' }, el('button', { className: 'btn danger', type: 'button', onclick: () => { closeSheet(); signOut(auth); } }, 'Sign out')),
     el('p', { className: 'fine' }, 'Only Canyon Springs management can see your email and address. For emergencies, call 911.'));
 }
+function openBoardMenu() {
+  clearSelection(); render();
+  const install = !standalone() && installEvt ? el('button', { className: 'btn pri', type: 'button', onclick: async () => { installEvt.prompt(); await installEvt.userChoice; installEvt = null; openBoardMenu(); } }, 'Install the app')
+    : !standalone() && isIOS ? el('div', { className: 'note' }, 'To install on iPhone: tap the Share button in Safari, then Add to Home Screen.') : null;
+  showSheet('menu', closeBtn(), el('h2', {}, me.name), el('p', { className: 'meta' }, me.email, el('br'), 'Board member'),
+    install,
+    el('div', { className: 'row' }, el('button', { className: 'btn', type: 'button', onclick: openDash }, 'Dashboard'),
+      el('button', { className: 'btn', type: 'button', onclick: () => openInbox() }, 'Resident reports')),
+    el('div', { className: 'row' }, el('button', { className: 'btn', type: 'button', onclick: openInfo }, 'Info & contacts'),
+      el('button', { className: 'btn acc', type: 'button', onclick: startPlacing }, 'Report a problem')),
+    el('div', { className: 'row' }, el('button', { className: 'btn danger', type: 'button', onclick: () => { closeSheet(); signOut(auth); } }, 'Sign out')),
+    el('p', { className: 'fine' }, 'You see the day-to-day work: every spot, its progress and timeline, and resident reports without names or contact details. Post questions or decisions on any work order’s timeline.'));
+}
 $('inboxBtn').addEventListener('click', () => (sheet.dataset.view === 'inbox' ? closeSheet() : openInbox()));
 $('myBtn').addEventListener('click', () => (sheet.dataset.view === 'mine' ? closeSheet() : openMine()));
 $('reportBtn').addEventListener('click', startPlacing);
+
+
+// ---------- dashboard (staff and board) ----------
+const median = (a) => { if (!a.length) return null; const b = [...a].sort((x, y) => x - y), m = b.length >> 1; return b.length % 2 ? b[m] : (b[m - 1] + b[m]) / 2; };
+function dashStats() {
+  const now = Date.now(), all = [...spots.values()];
+  const open = all.filter((x) => !x.done && clockOf(x));
+  const done30 = all.filter((x) => x.done && x.doneAt > now - 30 * DAY && clockOf(x));
+  const ages = done30.map((x) => clockOf(x).age);
+  return {
+    open, late: open.filter((x) => clockOf(x).level === 'late'), urgent: open.filter((x) => prOf(x) === 'urgent'),
+    unassigned: open.filter((x) => !x.assignee), waiting: open.filter((x) => x.stage === 'waiting'),
+    board: open.filter((x) => x.stage === 'waiting' && /board/i.test(x.waitReason || '')),
+    fixedWeek: all.filter((x) => x.done && x.doneAt > now - 7 * DAY).sort((a, b) => b.doneAt - a.doneAt),
+    medianFix: median(ages), onTime: done30.length ? Math.round(100 * done30.filter((x) => clockOf(x).level !== 'late').length / done30.length) : null, done30: done30.length,
+    rOpen: [...reports.values()].filter((r) => OPEN.includes(r.status)), rWeek: [...reports.values()].filter((r) => r.at > now - 7 * DAY)
+  };
+}
+function openDash() {
+  clearSelection(); render();
+  const st = dashStats();
+  const tile = (n, label, cls, onclick) => el('button', { className: 'tile' + (cls ? ' ' + cls : ''), type: 'button', onclick }, el('b', {}, String(n)), el('span', {}, label));
+  const row = (x) => el('li', {}, el('button', { type: 'button', onclick: () => openDetail(x.id) },
+    el('span', { className: 'dot', style: '--c:' + (x.done ? '#2B8A3E' : (CATS[x.cat] || CATS.note).c) }),
+    el('span', { className: 'nm' }, x.name),
+    el('span', { className: 'sub' }, clockChip(x), ' ', x.done ? (x.doneByName ? 'Done by ' + x.doneByName + ' · ' + when(x.doneAt) : when(x.doneAt))
+      : x.stage === 'waiting' ? 'Waiting on ' + (x.waitReason || '').toLowerCase() : x.assignee ? (x.stage === 'progress' ? 'In progress · ' : 'Assigned · ') + x.assigneeName : 'Unassigned')));
+  const section = (title, list, empty) => [el('h3', {}, title + ' (' + list.length + ')'),
+    list.length ? el('ul', { className: 'list' }, list.slice(0, 8).map(row)) : el('p', { className: 'empty' }, empty)];
+  const summary = () => {
+    const L = ['CANYON SPRINGS · MAINTENANCE UPDATE', new Date().toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }), '',
+      st.open.length + ' open work orders · ' + st.late.length + ' overdue · ' + st.urgent.length + ' urgent',
+      st.fixedWeek.length + ' fixed in the last 7 days',
+      st.medianFix != null ? 'Typical time to fix (last 30 days): ' + span(st.medianFix) + (st.onTime != null ? ' · ' + st.onTime + '% on time' : '') : null,
+      st.rOpen.length + ' resident reports open · ' + st.rWeek.length + ' new this week'].filter((x) => x != null);
+    if (st.board.length) L.push('', 'NEEDS A BOARD DECISION', ...st.board.map((x) => '• ' + x.name + ' — ' + (x.waitReason || '')));
+    if (st.late.length) L.push('', 'OVERDUE', ...st.late.map((x) => '• ' + x.name + ' — ' + span(-clockOf(x).left) + ' late' + (x.assigneeName ? ' (' + x.assigneeName + ')' : '')));
+    if (st.waiting.length) L.push('', 'WAITING ON', ...st.waiting.filter((x) => !st.board.includes(x)).map((x) => '• ' + x.name + ' — ' + (x.waitReason || '')));
+    if (st.fixedWeek.length) L.push('', 'FIXED THIS WEEK', ...st.fixedWeek.map((x) => '✅ ' + x.name + ' — ' + place(x.lat, x.lon)));
+    return L.join('\n');
+  };
+  showSheet('dash', closeBtn(), el('h2', {}, 'Dashboard'),
+    el('p', { className: 'meta' }, 'Live from the crew’s updates. Tap any item for its full timeline.'),
+    el('div', { className: 'tiles' },
+      tile(st.open.length, 'Open work orders', '', () => openList('open')),
+      tile(st.late.length, 'Overdue', st.late.length ? 'bad' : 'good', () => openList('late')),
+      tile(st.urgent.length, 'Urgent / safety', st.urgent.length ? 'warn' : ''),
+      tile(st.fixedWeek.length, 'Fixed in 7 days', 'good', () => openList('done')),
+      tile(st.medianFix != null ? span(st.medianFix) : '–', 'Typical time to fix (30 days)'),
+      tile(st.onTime != null ? st.onTime + '%' : '–', 'Fixed on time (30 days)', st.onTime != null && st.onTime < 80 ? 'warn' : ''),
+      tile(st.rOpen.length, 'Resident reports open', '', () => openInbox()),
+      tile(st.unassigned.length, 'Not assigned yet', st.unassigned.length ? 'warn' : '')),
+    st.board.length || can.board() ? section('Needs a board decision', st.board, 'Nothing is waiting on the board.') : null,
+    section('Overdue', st.late, 'Nothing is overdue.'),
+    section('Waiting on something', st.waiting.filter((x) => !st.board.includes(x)), 'Nothing is on hold.'),
+    section('Fixed in the last 7 days', st.fixedWeek, 'Nothing finished this week yet.'),
+    el('div', { className: 'row' }, el('button', { className: 'btn pri', type: 'button', onclick: () => share(summary(), 'Canyon Springs maintenance update') }, 'Share summary'),
+      el('button', { className: 'btn', type: 'button', onclick: () => copy(summary()) }, 'Copy')),
+    el('p', { className: 'fine' }, 'Targets: urgent (safety) fixed within 24 hours, normal within 7 days, low within 30 days, counted from when it was first reported.'));
+}
+$('dashBtn').addEventListener('click', () => (sheet.dataset.view === 'dash' ? closeSheet() : openDash()));
 
 // ---------- menu, users, activity, import ----------
 let installEvt = null;
@@ -1298,12 +1526,13 @@ const standalone = () => matchMedia('(display-mode: standalone)').matches || nav
 const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 function openMenu() {
   if (can.resident()) { openResMenu(); return; }
+  if (can.board()) { openBoardMenu(); return; }
   clearSelection(); render();
   const install = !standalone() && installEvt ? el('button', { className: 'btn pri', type: 'button', onclick: async () => { installEvt.prompt(); await installEvt.userChoice; installEvt = null; openMenu(); } }, 'Install the app')
     : !standalone() && isIOS ? el('div', { className: 'note' }, 'To install on iPhone: tap the Share button in Safari, then Add to Home Screen.') : null;
   showSheet('menu', closeBtn(), el('h2', {}, me.name), el('p', { className: 'meta' }, me.email, el('br'), ROLES[me.role]),
     install,
-    el('div', { className: 'row' }, el('button', { className: 'btn', type: 'button', onclick: openInfo }, 'Info & contacts')),
+    el('div', { className: 'row' }, el('button', { className: 'btn', type: 'button', onclick: openDash }, 'Dashboard'), el('button', { className: 'btn', type: 'button', onclick: openInfo }, 'Info & contacts')),
     can.write() ? el('div', { className: 'row' }, el('button', { className: 'btn', type: 'button', onclick: () => openReport() }, 'Daily report'),
       can.lead() ? el('button', { className: 'btn', type: 'button', onclick: openCrew }, 'Crew & hours') : null) : null,
     el('div', { className: 'row' }, can.lead() ? el('button', { className: 'btn', type: 'button', onclick: openActivity }, 'Activity log') : null,
@@ -1318,7 +1547,7 @@ let usersUnsub = null;
 function openUsers() {
   const ul = el('ul', { className: 'list users' }, el('li', { className: 'empty' }, 'Loading…'));
   showSheet('users', closeBtn(), el('h2', {}, 'People & roles'),
-    el('p', { className: 'meta' }, 'Staff: managers and maintenance coordinators can add and change spots; view only can look. Residents can send reports. Check a resident’s address before approving. Waiting or suspended means no access.'), ul);
+    el('p', { className: 'meta' }, 'Managers and maintenance coordinators add and update work. View only can look. Board members see day-to-day progress and resident reports without names, not crew locations, hours or this list. Residents send reports; check the address before approving. Waiting or suspended means no access.'), ul);
   usersUnsub = onSnapshot(collection(fs, 'users'), (snap) => {
     const us = snap.docs.map((d) => ({ uid: d.id, ...d.data() }))
       .sort((a, b) => (a.role === 'pending' ? 0 : 1) - (b.role === 'pending' ? 0 : 1) || ((a.kind === 'resident') - (b.kind === 'resident')) || (a.name || '').localeCompare(b.name || ''));
@@ -1329,13 +1558,15 @@ function openUsers() {
         (opts.includes(u.role) ? opts : [u.role, ...opts]).map((r) => el('option', { value: r, selected: r === u.role }, r === 'pending' ? 'Waiting (no access)' : r === 'suspended' ? 'Suspended (no access)' : ROLES[r])));
       sel.addEventListener('change', () => {
         const role = sel.value;
+        if (['viewer', 'maintenance', 'manager', 'admin'].includes(role)) setDoc(doc(fs, 'directory', u.uid), { name: u.name, role }).catch(() => { });
+        else deleteDoc(doc(fs, 'directory', u.uid)).catch(() => { });
         updateDoc(doc(fs, 'users', u.uid), { role, roleBy: me.name, roleAt: Date.now() })
           .then(() => toast(u.name + ' is now ' + (role === 'pending' ? 'waiting (no access)' : ROLES[role].toLowerCase()) + '.'))
           .catch((e) => toast(errText(e)));
         logActivity('set role ' + role, 'user', u.uid, u.name);
       });
       return el('li', {}, el('div', {}, el('b', {}, u.name || '(no name)'),
-        el('span', { className: 'badge ' + (resident ? 'res' : 'staff') }, resident ? 'Resident' : 'Staff'),
+        el('span', { className: 'badge ' + (u.role === 'board' ? 'brd' : resident ? 'res' : 'staff') }, u.role === 'board' ? 'Board' : resident ? 'Resident' : 'Staff'),
         u.role === 'pending' ? el('span', { className: 'badge' }, 'New') : null,
         el('div', { className: 'sub' }, u.email || ''),
         resident ? el('div', { className: 'sub' }, u.address ? 'Address: ' + u.address : 'No address given') : null), sel);
@@ -1393,7 +1624,7 @@ let dataUnsubs = [], deepLink = location.hash.slice(1);
 function stopData() {
   dataUnsubs.forEach((u) => u()); dataUnsubs = [];
   spots = new Map(); secNotes = new Map(); TAGS = []; INFO = null; sync.spots = null;
-  shift = null; stopShiftTracking(); crew = new Map();
+  shift = null; stopShiftTracking(); crew = new Map(); directory = new Map();
   reports = new Map(); pins = new Map(); onReports.seenOnce = false; rptLayer.clearLayers();
   closeSheet(); stopPlacing(); setTagToggle(); drawTags(); render(); updateClock();
 }
@@ -1411,8 +1642,14 @@ function startData() {
     setSync(); return;
   }
   sync.spots = 'cache'; setSync();
+  let spotsLoaded = false;
   dataUnsubs.push(onSnapshot(collection(fs, 'spots'), { includeMetadataChanges: true }, (snap) => {
+    const before = spots;
     spots = new Map(snap.docs.map((d) => [d.id, { id: d.id, ...d.data() }]));
+    // Heads-up when someone else assigns you a work order while the app is open.
+    if (spotsLoaded && can.write()) for (const x of spots.values())
+      if (x.assignee === me.uid && x.assignedByName !== me.name && (before.get(x.id) || {}).assignee !== me.uid) { toast('Assigned to you: ' + x.name); break; }
+    if (!snap.metadata.fromCache) spotsLoaded = true;
     sync.spots = snap.metadata.fromCache ? 'cache' : 'live'; sync.pending = snap.metadata.hasPendingWrites; setSync();
     render();
     if (sheet.dataset.view === 'detail' && selected && !spots.has(selected)) closeSheet();
@@ -1422,8 +1659,15 @@ function startData() {
     secNotes = new Map(snap.docs.map((d) => [d.id, { id: d.id, ...d.data() }]));
     if (sheet.dataset.view === 'section' && redrawNotes) redrawNotes();
   }, () => { }));
-  dataUnsubs.push(onSnapshot(doc(fs, 'content', 'tags'), (snap) => {
+  if (can.read()) dataUnsubs.push(onSnapshot(doc(fs, 'content', 'tags'), (snap) => {
     TAGS = (snap.exists() && snap.data().list) || []; setTagToggle(); drawTags();
+  }, () => { }));
+  // Staff directory for the Assign list. Each staff member keeps their own entry current.
+  if (can.read()) dataUnsubs.push(onSnapshot(collection(fs, 'directory'), (snap) => {
+    directory = new Map(snap.docs.map((d) => [d.id, d.data()]));
+    const mine = directory.get(me.uid);
+    if (!snap.metadata.fromCache && (!mine || mine.name !== me.name || mine.role !== me.role))
+      setDoc(doc(fs, 'directory', me.uid), { name: me.name, role: me.role }).catch(() => { });
   }, () => { }));
   dataUnsubs.push(onSnapshot(doc(fs, 'content', 'info'), (snap) => { INFO = snap.exists() ? snap.data() : null; }, () => { }));
   if (can.write()) dataUnsubs.push(onSnapshot(doc(fs, 'crew', me.uid), (snap) => {
@@ -1577,7 +1821,7 @@ onAuthStateChanged(auth, (u) => {
     const d = snap.data(), prev = me && me.role;
     me = { uid: u.uid, name: d.name, email: d.email || u.email || '', role: d.role, kind: d.kind || (d.role !== 'pending' ? 'staff' : ''), address: d.address || '' };
     applyWrite(); setSync();
-    if (!can.read() && !can.resident()) { if (prev && prev !== me.role) stopData(); showWaiting(); return; }
+    if (!can.view() && !can.resident()) { if (prev && prev !== me.role) stopData(); showWaiting(); return; }
     $('gate').hidden = true;
     map.invalidateSize();
     if (prev !== me.role) startData();
