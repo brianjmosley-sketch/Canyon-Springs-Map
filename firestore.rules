@@ -7,6 +7,8 @@ rules_version = '2';
 //   maintenance – maintenance coordinator: can add, edit and finish spots and notes
 //   manager     – same as maintenance, plus can delete anyone's spots and notes and read the activity log
 //   admin       – everything, plus approving people, setting roles and importing Info and scan tags
+//   resident    – a verified resident: can send problem reports and see only their own
+//   suspended   – no access
 // Every spot and note records who added it and who last changed it, and those names must match the
 // signed-in person's profile, so entries can't be made under someone else's name.
 
@@ -22,20 +24,29 @@ service cloud.firestore {
     function isLead() { return role() in ['admin', 'manager']; }
     function canRead() { return role() in ['admin', 'manager', 'maintenance', 'viewer']; }
     function canWrite() { return role() in ['admin', 'manager', 'maintenance']; }
+    function isResident() { return role() == 'resident'; }
     function myName() { return profile().name; }
     function str(v, max) { return v is string && v.size() <= max; }
 
+    // Managers can open one person's profile (a resident's email and address on a report); only admins list everyone.
     match /users/{uid} {
-      allow get: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow get: if signedIn() && (request.auth.uid == uid || isLead());
       allow list: if isAdmin();
       allow create: if signedIn() && request.auth.uid == uid
-        && request.resource.data.keys().hasOnly(['name', 'email', 'role', 'created'])
+        && request.resource.data.keys().hasOnly(['name', 'email', 'role', 'created', 'kind', 'address'])
         && request.resource.data.role == 'pending'
         && str(request.resource.data.name, 60) && request.resource.data.name.size() > 0
-        && request.resource.data.email == request.auth.token.get('email', '');
-      allow update: if isAdmin()
-        && request.resource.data.role in ['pending', 'viewer', 'maintenance', 'manager', 'admin']
-        && str(request.resource.data.name, 60);
+        && request.resource.data.email == request.auth.token.get('email', '')
+        && (!('kind' in request.resource.data) || request.resource.data.kind in ['resident', 'staff'])
+        && (!('address' in request.resource.data) || str(request.resource.data.address, 120));
+      // While still waiting, a person can say whether they're a resident and give their address.
+      allow update: if (signedIn() && request.auth.uid == uid && resource.data.role == 'pending'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['kind', 'address'])
+          && request.resource.data.kind in ['resident', 'staff']
+          && (!('address' in request.resource.data) || str(request.resource.data.address, 120)))
+        || (isAdmin()
+          && request.resource.data.role in ['pending', 'viewer', 'maintenance', 'manager', 'admin', 'resident', 'suspended']
+          && str(request.resource.data.name, 60));
       allow delete: if isAdmin();
     }
 
@@ -47,7 +58,7 @@ service cloud.firestore {
 
     function spotOk(d) {
       return d.keys().hasOnly(['name', 'note', 'cat', 'done', 'lat', 'lon', 'at', 'updated', 'by', 'byName',
-          'updatedBy', 'updatedByName', 'doneAt', 'doneBy', 'doneByName', 'photos'])
+          'updatedBy', 'updatedByName', 'doneAt', 'doneBy', 'doneByName', 'photos', 'reportId'])
         && (!('photos' in d) || (d.photos is list && d.photos.size() <= 12))
         && str(d.name, 80) && d.name.size() > 0 && str(d.note, 2000)
         && d.cat in ['note', 'repair', 'irrigation', 'landmark']
@@ -114,6 +125,93 @@ service cloud.firestore {
         && request.resource.data.end is number && request.resource.data.end > resource.data.start
         && request.resource.data.srvEnd == request.time;
       allow delete: if false;
+    }
+
+    // ---------- resident reports ----------
+    function rcat(c) { return c in ['trip', 'lighting', 'water', 'landscape', 'amenity', 'gate', 'trash', 'other']; }
+    function rstatus(s) { return s in ['new', 'received', 'scheduled', 'fixed', 'forwarded', 'closed']; }
+    function limitsPath() { return /databases/$(database)/documents/limits/$(request.auth.uid); }
+
+    // Spam limit: one report every 10 minutes and 5 per day (UTC) per resident. A report can only be
+    // created in the same write that updates this counter.
+    match /limits/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow create: if isResident() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['last', 'count'])
+        && request.resource.data.last == request.time && request.resource.data.count == 1;
+      allow update: if isResident() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['last', 'count'])
+        && request.resource.data.last == request.time
+        && request.time > resource.data.last + duration.value(10, 'm')
+        && ((resource.data.last.date() == request.time.date()
+              && request.resource.data.count == resource.data.count + 1 && request.resource.data.count <= 5)
+          || (resource.data.last.date() != request.time.date() && request.resource.data.count == 1));
+      allow delete: if isAdmin();
+    }
+
+    match /reports/{id} {
+      allow read: if canRead() || (isResident() && resource.data.uid == request.auth.uid);
+      allow create: if isResident()
+        && request.resource.data.keys().hasOnly(['uid', 'name', 'cat', 'hazard', 'text', 'lat', 'lon', 'photos', 'status',
+            'statusNote', 'forwardTo', 'at', 'srv', 'updated', 'updatedByName', 'spotId', 'lastFrom', 'lastMsgAt'])
+        && request.resource.data.uid == request.auth.uid && request.resource.data.name == myName()
+        && rcat(request.resource.data.cat) && request.resource.data.hazard is bool
+        && str(request.resource.data.text, 1000) && request.resource.data.text.size() > 0
+        && request.resource.data.lat is number && request.resource.data.lon is number
+        && request.resource.data.photos.size() == 0 && request.resource.data.status == 'new'
+        && request.resource.data.srv == request.time && request.resource.data.lastFrom == 'resident'
+        && getAfter(limitsPath()).data.last == request.time;
+      // The resident can add photos (up to 3) and mark that they wrote a message.
+      // Staff who can edit spots can change the status, reply, and link a crew spot.
+      allow update: if (isResident() && resource.data.uid == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['photos', 'updated', 'lastFrom', 'lastMsgAt'])
+          && request.resource.data.photos is list && request.resource.data.photos.size() <= 3
+          && (request.resource.data.lastFrom == 'resident' || request.resource.data.lastFrom == resource.data.lastFrom))
+        || (canWrite()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'statusNote', 'forwardTo', 'updated', 'updatedByName', 'spotId', 'lastFrom', 'lastMsgAt'])
+          && rstatus(request.resource.data.status) && str(request.resource.data.statusNote, 500) && str(request.resource.data.forwardTo, 80)
+          && request.resource.data.updatedByName == myName()
+          && (request.resource.data.lastFrom == 'staff' || request.resource.data.lastFrom == resource.data.lastFrom));
+      allow delete: if isAdmin();
+
+      match /messages/{mid} {
+        allow read: if canRead()
+          || (isResident() && get(/databases/$(database)/documents/reports/$(id)).data.uid == request.auth.uid);
+        allow create: if request.resource.data.keys().hasOnly(['uid', 'name', 'from', 'text', 'at', 'srv'])
+          && request.resource.data.uid == request.auth.uid && request.resource.data.name == myName()
+          && str(request.resource.data.text, 1000) && request.resource.data.text.size() > 0
+          && request.resource.data.srv == request.time
+          && ((isResident() && request.resource.data.from == 'resident'
+                && get(/databases/$(database)/documents/reports/$(id)).data.uid == request.auth.uid)
+            || (canWrite() && request.resource.data.from == 'staff'));
+        allow update, delete: if false;
+      }
+    }
+
+    // Map pins for open reports: category, hazard, status, date and a "me too" count. No names or text,
+    // so residents can see what's already reported near them.
+    match /reportPins/{id} {
+      allow read: if canRead() || isResident();
+      allow create: if isResident()
+        && request.resource.data.keys().hasOnly(['cat', 'hazard', 'lat', 'lon', 'status', 'open', 'at', 'count'])
+        && request.resource.data.status == 'new' && request.resource.data.open == true && request.resource.data.count == 1
+        && getAfter(/databases/$(database)/documents/reports/$(id)).data.uid == request.auth.uid;
+      allow update: if (canWrite() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'open'])
+          && rstatus(request.resource.data.status) && request.resource.data.open is bool)
+        || (isResident() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['count'])
+          && request.resource.data.count == resource.data.count + 1
+          && get(/databases/$(database)/documents/reports/$(id)).data.uid != request.auth.uid
+          && !exists(/databases/$(database)/documents/reportPins/$(id)/metoo/$(request.auth.uid))
+          && existsAfter(/databases/$(database)/documents/reportPins/$(id)/metoo/$(request.auth.uid)));
+      allow delete: if isAdmin();
+
+      match /metoo/{uid} {
+        allow read: if signedIn() && (request.auth.uid == uid || canRead());
+        allow create: if isResident() && request.auth.uid == uid
+          && request.resource.data.keys().hasOnly(['at'])
+          && getAfter(/databases/$(database)/documents/reportPins/$(id)).data.count == get(/databases/$(database)/documents/reportPins/$(id)).data.count + 1;
+        allow update, delete: if false;
+      }
     }
   }
 }

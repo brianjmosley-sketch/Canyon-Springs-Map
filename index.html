@@ -37,7 +37,8 @@ button,input,select,textarea{font:inherit;color:inherit}
 .btn.acc{background:var(--acc);border-color:var(--acc);color:#fff}
 .btn.danger{color:#C92A2A}
 .top .btn{background:rgba(255,255,255,.12);border-color:rgba(255,255,255,.25);color:#fff;padding:0 12px}
-.top .menu{width:44px;padding:0}
+.top .menu,#infoBtn{width:44px;padding:0}
+@media (max-width:430px){.top{gap:6px}.top .btn{padding:0 10px;font-size:14px}.top h1{font-size:16.5px}}
 
 .stage{position:relative;flex:1;display:flex;min-height:0}
 #map{flex:1;background:#F4F1E8}
@@ -68,6 +69,28 @@ button,input,select,textarea{font:inherit;color:inherit}
 .lbbar p{margin:0 0 8px;font-size:14px;color:#C9CED6;text-align:center}
 .lbbtns{display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
 .lbbtns .btn{min-width:56px}
+.badge.red{background:#FFE3E3;color:#A51111}
+.badge.res{background:#E7F5FF;color:#1864AB}.badge.staff{background:#EDF2FF;color:#364FC7}
+.rpt.sel{filter:drop-shadow(0 0 4px rgba(31,58,95,.9))}
+.rpt{filter:drop-shadow(0 2px 3px rgba(0,0,0,.35));display:block}
+.nearby{background:var(--field);border-radius:12px;padding:12px;margin:8px 0 4px}
+.nearrow{display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px dashed var(--line)}
+.nearrow>div{flex:1}.nearrow .nm{display:block;font-weight:650;font-size:15px}.nearrow .sub{display:block;color:var(--mute);font-size:13.5px}
+.nearrow .btn{min-height:40px;font-size:14px;padding:0 12px}
+.steps4{display:flex;list-style:none;padding:0;margin:4px 0 12px;gap:4px}
+.steps4 li{flex:1;text-align:center;font-size:12.5px;font-weight:650;color:var(--mute);padding-top:10px;border-top:4px solid var(--line)}
+.steps4 li.on{color:#2B8A3E;border-top-color:#2B8A3E}
+.statusnote{border-left:4px solid #5E636B}
+.contact{background:var(--field);border-radius:10px;padding:10px 12px;margin-top:12px;font-size:15px}
+.contact b{display:block;font-size:13px;color:var(--mute)}
+.thread{list-style:none;padding:0;margin:6px 0 0}
+.thread li{padding:9px 12px;border-radius:12px;margin:6px 0;background:var(--field);max-width:92%}
+.thread li.staff{background:#E7F5FF;color:#1B2B3A;margin-left:auto}
+.thread li.empty{background:none;color:var(--mute);padding:6px 2px}
+.thread time{display:block;font-size:12.5px;color:var(--mute)}
+.thread li.staff time{color:#1864AB}
+.thread p{margin:2px 0 0;white-space:pre-wrap;overflow-wrap:anywhere}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
 .report{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--field);border-radius:10px;padding:12px;margin-top:14px;font-size:14.5px;line-height:1.55}
 .pin{width:28px;height:28px;border-radius:50% 50% 50% 0;transform:rotate(-45deg);background:var(--c);border:2.5px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,.4);display:grid;place-items:center}
 .pin i{width:8px;height:8px;border-radius:50%;background:#fff;display:block}
@@ -163,8 +186,10 @@ textarea{min-height:110px;resize:vertical}
 
 <header class="top">
   <div class="grow"><h1>Canyon Springs</h1><small id="sync">Field map</small></div>
-  <button class="btn" id="infoBtn" type="button">Info</button>
+  <button class="btn" id="infoBtn" type="button" aria-label="Info and contacts"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="9.5"/><path d="M12 11v6M12 7.5v.01"/></svg></button>
   <button class="btn" id="listBtn" type="button">Spots <span id="count">0</span></button>
+  <button class="btn" id="inboxBtn" type="button" hidden>Inbox <span id="inboxCount">0</span></button>
+  <button class="btn" id="myBtn" type="button" hidden>My reports <span id="myCount">0</span></button>
   <button class="btn menu" id="menuBtn" type="button" aria-label="Menu"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
 </header>
 
@@ -173,8 +198,9 @@ textarea{min-height:110px;resize:vertical}
   <button class="btn mapbtn clock" id="clockBtn" type="button" hidden>Clock in</button>
   <button class="btn mapbtn tagtoggle" id="tagToggle" type="button" aria-pressed="false" hidden>Show scan tags</button>
   <button class="btn mapbtn locate" id="locateBtn" type="button" aria-pressed="false" aria-label="Show my location"><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg></button>
-  <div class="banner" id="banner" hidden><span>Tap the map where the spot is</span><button class="btn" id="hereBtn" type="button">Use my location</button><button class="btn" id="cancelPlace" type="button">Cancel</button></div>
+  <div class="banner" id="banner" hidden><span id="bannerText">Tap the map where the spot is</span><button class="btn" id="hereBtn" type="button">Use my location</button><button class="btn" id="cancelPlace" type="button">Cancel</button></div>
   <button class="btn acc fab" id="addBtn" type="button" hidden><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>Add spot</button>
+  <button class="btn acc fab" id="reportBtn" type="button" hidden><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"><path d="M12 3 L22 20 H2 Z"/><path d="M12 10v4M12 17v.01"/></svg>Report a problem</button>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 </main>
 <section class="sheet" id="sheet" hidden aria-live="polite"></section>

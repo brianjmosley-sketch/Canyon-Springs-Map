@@ -11,6 +11,8 @@ A phone app for the Canyon Springs crew: the cleaned-up site map, spots with not
 | Maintenance coordinator | ✓ | ✓ (deletes own only) | – | – |
 | Manager | ✓ | ✓ | ✓ | – |
 | Admin | ✓ | ✓ | ✓ | ✓ |
+| Resident | Only their own reports | Sends reports, photos and messages | – | – |
+| Suspended | – | – | – | – |
 
 Every spot shows who added it, who marked it done and who last changed it. Names come from the person's account and the database rules reject entries made under anyone else's name. The activity log is append-only and stamped with the server's clock.
 
@@ -32,6 +34,12 @@ Every spot shows who added it, who marked it done and who last changed it. Names
 ## Clock in and crew locations
 
 Crew tap **Clock in** on the map. While clocked in with the app open, their position is shared with managers and admins (Menu → Crew & hours, and green dots on the map). Clocking out clears it. Web apps can't read GPS with the app closed or the screen off, so positions show "last seen" times.
+
+## Resident reports
+
+Residents sign up with **New here → I live here** and give their address. Approve them in **People & roles** after checking the address. They drop a pin, pick a category, can mark it a safety hazard, describe it and add up to 3 photos. They see only their own reports, plus the category and date of open reports near a new one so they can tap **Me too** instead of filing a duplicate. Limits: one report every 10 minutes and 5 a day per resident, enforced by the database rules.
+
+Staff see reports in **Inbox** and as triangles on the map. Opening a new one marks it received. Statuses: received, scheduled, fixed, not ours (forwarded, with who handles it), closed. **Make it a crew spot** links a spot; marking that spot done marks the report fixed. Only managers and admins see a resident's email and address.
 
 ## Adding people
 

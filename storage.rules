@@ -17,5 +17,17 @@ service firebase.storage {
       // Managers and admins can remove any photo; everyone else only their own.
       allow delete: if signedIn() && (role() in ['admin', 'manager'] || resource.metadata.by == request.auth.uid);
     }
+
+    // Resident report photos: the resident who sent the report adds them; staff and that resident can view.
+    match /reports/{reportId}/{file} {
+      function owner() { return firestore.get(/databases/(default)/documents/reports/$(reportId)).data.uid; }
+      allow read: if signedIn() && (role() in ['admin', 'manager', 'maintenance', 'viewer'] || owner() == request.auth.uid);
+      allow create: if signedIn() && role() == 'resident' && owner() == request.auth.uid
+        && request.resource.size < 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*')
+        && request.resource.metadata.by == request.auth.uid;
+      allow update: if false;
+      allow delete: if signedIn() && role() == 'admin';
+    }
   }
 }
