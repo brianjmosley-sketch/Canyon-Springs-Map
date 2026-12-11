@@ -253,5 +253,11 @@ service cloud.firestore {
         allow update, delete: if false;
       }
     }
+
+    // Version check: the app reads meta/<version> to confirm these rules are the ones it expects.
+    // Change the version here and in app.js (RULES_VERSION) whenever the rules change.
+    match /meta/{v} {
+      allow get: if signedIn() && v == 'rules-2026-12-11';
+    }
   }
 }

@@ -28,6 +28,8 @@ if (['localhost', '127.0.0.1'].includes(location.hostname) && new URLSearchParam
 }
 
 // ---------- roles ----------
+const RULES_VERSION = 'rules-2026-12-11'; // must match the meta/{v} block in firestore.rules
+let preview = null; // 'resident' or 'board' while an admin previews those screens (nothing is saved)
 const ROLES = { admin: 'Admin', manager: 'Manager', maintenance: 'Maintenance coordinator', viewer: 'View only', board: 'Board member', resident: 'Resident', suspended: 'Suspended', pending: 'Waiting for approval' };
 const STAFF_ROLES = ['pending', 'viewer', 'maintenance', 'manager', 'admin', 'board', 'suspended'];
 const RESIDENT_ROLES = ['pending', 'resident', 'board', 'suspended'];
@@ -134,7 +136,7 @@ async function share(text, title, area) {
 }
 function errText(e) {
   const c = (e && e.code) || '';
-  if (c.includes('permission-denied')) return "Your account isn't allowed to do that.";
+  if (c.includes('permission-denied')) return rulesOld && can.admin() ? 'Firebase blocked that because its database rules are out of date. See the yellow bar at the top.' : "Your account isn't allowed to do that.";
   if (c.includes('unavailable')) return 'No signal. It will save when you are back online.';
   return 'Could not save. Check your signal and try again.';
 }
@@ -149,6 +151,7 @@ try { showTags = localStorage.getItem('cs-show-tags') === '1'; } catch { }
 const sync = { spots: null, pending: false };
 function setSync() {
   const s = $('sync');
+  if (me && preview) { s.textContent = me.name + ' · previewing ' + ROLES[me.role].toLowerCase(); return; }
   if (me && can.resident()) { s.textContent = me.name + ' · Resident'; return; }
   if (!me || !can.view()) { s.textContent = 'Field map'; return; }
   if (!navigator.onLine) s.textContent = 'Offline · changes sync when back online';
@@ -197,7 +200,7 @@ function clockOf(x, now = Date.now()) {
   return { p, start, age, left: p.fix - age, level, respLate };
 }
 function logWO(id, kind, text) {
-  if (!can.write() && !can.board()) return;
+  if (previewBlocked() || (!can.write() && !can.board())) return;
   setDoc(doc(fs, 'spots', id, 'log', rid('l')), { kind, text: String(text || '').slice(0, 500), by: me.uid, byName: me.name, role: me.role, at: Date.now(), srv: serverTimestamp() }).catch((e) => toast(errText(e)));
 }
 function updateWO(id, changes, text) {
@@ -294,6 +297,7 @@ const PHOTO_KIND = {
     stamp: () => ({ updated: Date.now() }) }
 };
 async function uploadPhotos(itemId, fileList, kind = 'spots') {
+  if (previewBlocked()) return;
   const K = PHOTO_KIND[kind];
   let files = [...fileList].filter((f) => /^image\//.test(f.type) || /\.(jpe?g|png|webp|heic|heif)$/i.test(f.name));
   if (!files.length) return;
@@ -1184,6 +1188,7 @@ function setReportStatus(r0, status, note, forwardTo, spotId) {
   logActivity('marked ' + RSTATUS[status].staff.toLowerCase(), 'report', r.id, rcat(r).label + ': ' + clip(r.text, 80));
 }
 async function sendMessage(r, text) {
+  if (preview) throw { code: 'preview' };
   const now = Date.now(), staff = can.read(), b = writeBatch(fs);
   b.set(doc(fs, 'reports', r.id, 'messages', rid('m')), { uid: me.uid, name: me.name, from: staff ? 'staff' : 'resident', text, at: now, srv: serverTimestamp() });
   b.update(doc(fs, 'reports', r.id), staff ? { lastFrom: 'staff', lastMsgAt: now, updated: now, updatedByName: me.name } : { lastFrom: 'resident', lastMsgAt: now, updated: now });
@@ -1192,7 +1197,7 @@ async function sendMessage(r, text) {
   if (!staff) markSeen(r.id);
 }
 async function meToo(pinId, btn) {
-  if (metooDone.has(pinId)) return;
+  if (previewBlocked() || metooDone.has(pinId)) return;
   btn.disabled = true;
   try {
     const b = writeBatch(fs);
@@ -1207,6 +1212,7 @@ async function meToo(pinId, btn) {
   }
 }
 async function submitReport(d, files) {
+  if (preview) throw { code: 'preview' };
   if (!navigator.onLine) throw { code: 'offline' };
   const limRef = doc(fs, 'limits', me.uid), lim = await getDoc(limRef), L0 = lim.exists() ? lim.data() : null, now = Date.now();
   let count = 1;
@@ -1266,7 +1272,7 @@ function openReportForm(lat, lon) {
       closeSheet(); openReportDetail(id); toast('Report sent. Management will see it right away.');
     } catch (e) {
       const c = (e && e.code) || '';
-      err.textContent = c === 'offline' ? 'You need signal to send a report.'
+      err.textContent = c === 'preview' ? 'Preview only: reports are not sent while you preview.' : c === 'offline' ? 'You need signal to send a report.'
         : c === 'limit-wait' ? 'You can send one report every 10 minutes. Try again in ' + e.mins + (e.mins > 1 ? ' minutes.' : ' minute.')
         : c === 'limit-day' ? "You've sent 5 reports today, the daily limit. For an emergency, call the guardhouse or 911."
         : c.includes('permission') ? 'That report was not accepted. You may have hit the limit of one report every 10 minutes or 5 a day.'
@@ -1332,7 +1338,7 @@ function openReportDetail(id) {
   const sendBtn = el('button', { className: 'btn pri', type: 'button', onclick: async () => {
     const t = msg.value.trim(); if (!t) { msg.focus(); return; }
     sendBtn.disabled = true;
-    try { await sendMessage(reports.get(id) || r0, t); msg.value = ''; } catch (e) { toast(errText(e)); }
+    try { await sendMessage(reports.get(id) || r0, t); msg.value = ''; } catch (e) { toast(e && e.code === 'preview' ? 'Preview only. Nothing is saved.' : errText(e)); }
     sendBtn.disabled = false;
   } }, staff ? 'Send reply' : 'Send message');
   const canMsg = board ? false : staff ? can.write() : true;
@@ -1524,6 +1530,33 @@ let installEvt = null;
 addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installEvt = e; });
 const standalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
 const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+// ---------- preview and rules check ----------
+function previewBlocked() { if (!preview) return false; toast('Preview only. Nothing is saved.'); return true; }
+function showBars() {
+  $('previewBar').hidden = !preview;
+  if (preview) $('previewText').textContent = 'Previewing as a ' + ROLES[preview].toLowerCase() + '. Nothing is saved.';
+  $('rulesBar').hidden = !(rulesOld && me && (me.realRole || me.role) === 'admin');
+}
+function startPreview(role) {
+  if (!me || (me.realRole || me.role) !== 'admin') return;
+  me.realRole = me.realRole || me.role; me.role = role; preview = role;
+  closeSheet(); showBars(); startData(); setSync(); map.invalidateSize();
+  toast('Previewing as a ' + ROLES[role].toLowerCase() + '.');
+}
+function endPreview() {
+  if (!preview) return;
+  me.role = me.realRole; delete me.realRole; preview = null;
+  closeSheet(); showBars(); startData(); setSync(); map.invalidateSize();
+}
+$('previewExit').addEventListener('click', endPreview);
+let rulesOld = false, rulesChecked = false;
+async function checkRules() {
+  try { await getDoc(doc(fs, 'meta', RULES_VERSION)); rulesOld = false; }
+  catch (e) { if (String(e && e.code).includes('permission')) rulesOld = true; }
+  showBars(); map.invalidateSize();
+  if (rulesOld && !can.admin() && can.write()) toast('The app was updated but the database rules were not. Ask an admin to publish them.');
+}
+
 function openMenu() {
   if (can.resident()) { openResMenu(); return; }
   if (can.board()) { openBoardMenu(); return; }
@@ -1537,6 +1570,8 @@ function openMenu() {
       can.lead() ? el('button', { className: 'btn', type: 'button', onclick: openCrew }, 'Crew & hours') : null) : null,
     el('div', { className: 'row' }, can.lead() ? el('button', { className: 'btn', type: 'button', onclick: openActivity }, 'Activity log') : null,
       can.admin() ? el('button', { className: 'btn', type: 'button', onclick: openUsers }, 'People & roles') : null),
+    can.admin() ? el('div', { className: 'row' }, el('button', { className: 'btn', type: 'button', onclick: () => startPreview('resident') }, 'Preview as resident'),
+      el('button', { className: 'btn', type: 'button', onclick: () => startPreview('board') }, 'Preview as board')) : null,
     can.admin() ? el('div', { className: 'row' }, el('button', { className: 'btn', type: 'button', onclick: openImport }, 'Import setup file')) : null,
     el('div', { className: 'row' }, el('button', { className: 'btn danger', type: 'button', onclick: () => { closeSheet(); signOut(auth); } }, 'Sign out')),
     el('p', { className: 'fine' }, can.write() ? 'Your location is shared with managers only while you are clocked in and the app is open. The rest of the time it stays on this phone.' : 'Location is only used on this phone, to show where you are and to drop pins.'));
@@ -1801,7 +1836,7 @@ function showGateError(e) {
 let profileUnsub = null;
 onAuthStateChanged(auth, (u) => {
   if (profileUnsub) { profileUnsub(); profileUnsub = null; }
-  me = null; stopData(); stopLocate(); applyWrite(); setSync();
+  me = null; preview = null; rulesOld = false; rulesChecked = false; showBars(); stopData(); stopLocate(); applyWrite(); setSync();
   if (!u) { showSignIn('in'); return; }
   gate(el('p', {}, 'Loading your account…'));
   const ref = doc(fs, 'users', u.uid);
@@ -1820,11 +1855,13 @@ onAuthStateChanged(auth, (u) => {
     }
     const d = snap.data(), prev = me && me.role;
     me = { uid: u.uid, name: d.name, email: d.email || u.email || '', role: d.role, kind: d.kind || (d.role !== 'pending' ? 'staff' : ''), address: d.address || '' };
+    if (preview && d.role === 'admin') { me.realRole = 'admin'; me.role = preview; }
+    else if (preview) { preview = null; showBars(); }
     applyWrite(); setSync();
     if (!can.view() && !can.resident()) { if (prev && prev !== me.role) stopData(); showWaiting(); return; }
     $('gate').hidden = true;
     map.invalidateSize();
-    if (prev !== me.role) startData();
+    if (prev !== me.role) { startData(); if (!rulesChecked) { rulesChecked = true; checkRules(); } }
   }, (e) => showGateError(e));
 });
 

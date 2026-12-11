@@ -114,6 +114,9 @@ button,input,select,textarea{font:inherit;color:inherit}
 .tile.bad{background:light-dark(#FFF5F5,#3A1D20);border-color:light-dark(#FFC9C9,#7A2E33)}.tile.bad b{color:#C92A2A}
 .tile.warn{background:light-dark(#FFF9DB,#352C10);border-color:light-dark(#FFE066,#7A6420)}.tile.warn b{color:#9C6500}
 .tile.good b{color:#2B8A3E}
+.bar{display:flex;align-items:center;justify-content:center;gap:10px;flex-wrap:wrap;padding:8px 12px;background:#5F3DC4;color:#fff;font-weight:650;font-size:14.5px;text-align:center;z-index:900}
+.bar .btn{min-height:38px;padding:0 14px;background:#fff;color:#5F3DC4;border:0;font-size:14px}
+.bar.warn{background:#FFE066;color:#3D2E00}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
 .report{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--field);border-radius:10px;padding:12px;margin-top:14px;font-size:14.5px;line-height:1.55}
 .pin{width:28px;height:28px;border-radius:50% 50% 50% 0;transform:rotate(-45deg);background:var(--c);border:2.5px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,.4);display:grid;place-items:center}
@@ -218,6 +221,8 @@ textarea{min-height:110px;resize:vertical}
   <button class="btn menu" id="menuBtn" type="button" aria-label="Menu"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
 </header>
 
+<div class="bar warn" id="rulesBar" hidden>Firebase is still using old database rules, so saving won't work. Publish the newest <b>firestore.rules</b>, then reopen the app.</div>
+<div class="bar" id="previewBar" hidden><span id="previewText"></span><button class="btn" id="previewExit" type="button">Exit preview</button></div>
 <main class="stage" id="stage">
   <div id="map" role="application" aria-label="Canyon Springs map. Drag to pan, pinch or use the zoom buttons."></div>
   <button class="btn mapbtn clock" id="clockBtn" type="button" hidden>Clock in</button>
