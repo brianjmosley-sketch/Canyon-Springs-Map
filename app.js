@@ -1774,7 +1774,7 @@ function onReports() {
 
 // ---------- sign-in screens ----------
 const gateCard = $('gateCard');
-const logo = () => el('div', { className: 'logo' }, el('img', { src: 'icons/icon-192.png', alt: '' }), el('div', {}, el('h1', {}, 'Canyon Springs'), el('p', { style: 'margin:0' }, 'Field map')));
+const logo = () => el('div', { className: 'logo' }, el('img', { src: 'icons/icon-192.png?v=2', alt: '' }), el('div', {}, el('h1', {}, 'Canyon Springs'), el('p', { style: 'margin:0' }, 'Field map')));
 function gate(...kids) { $('gate').hidden = false; gateCard.replaceChildren(logo(), ...kids.flat(Infinity).filter(Boolean)); }
 function authErr(e) {
   const c = (e && e.code) || '';
