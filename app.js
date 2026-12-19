@@ -142,7 +142,10 @@ function errText(e) {
 }
 
 // ---------- shared state ----------
-let spots = new Map(), secNotes = new Map(), TAGS = [], INFO = null;
+let spots = new Map(), secNotes = new Map(), TAGS = [], METERS = [], INFO = null;
+// Items in the scan-tag list that are irrigation meters are fixed equipment, not guard scan points:
+// they show on the map as irrigation meters, at the same position, and stay out of the scan tags.
+const isMeter = (t) => /meter|irrigation/i.test((t.obj || '') + ' ' + (t.addr || ''));
 let selected = null, selTag = null, selLm = null, selSec = null, redrawNotes = null;
 let placing = false, editing = null, temp = null, showTags = false;
 try { showTags = localStorage.getItem('cs-show-tags') === '1'; } catch { }
@@ -428,7 +431,7 @@ function openSection(sec) {
   clearSelection(); selSec = sec;
   render(); drawTags(); drawLandmarks(); highlightSec();
   const streets = [...new Set(STREETS.filter((x) => x[1] === sec).map((x) => x[0]))].sort();
-  const tags = TAGS.filter((t) => t.sec === sec);
+  const tags = TAGS.filter((t) => t.sec === sec), meters = METERS.filter((t) => t.sec === sec);
   const here = [...spots.values()].filter((x) => inSec(sec, x.lat, x.lon));
   const list = el('ul', { className: 'nlist' });
   const notesFor = () => [...secNotes.values()].filter((n) => n.sec === sec).sort((a, b) => b.at - a.at);
@@ -463,6 +466,8 @@ function openSection(sec) {
     el('details', { className: 'facts' }, el('summary', {}, 'Streets (' + streets.length + ')'), el('p', {}, streets.join(' · '))),
     tags.length ? el('details', { className: 'facts' }, el('summary', {}, 'Scan tags (' + tags.length + ')'),
       el('div', { className: 'links' }, tags.map((t) => el('button', { className: 'btn', type: 'button', onclick: () => openTag(t.n) }, t.n + ' · ' + t.addr)))) : null,
+    meters.length ? el('details', { className: 'facts' }, el('summary', {}, 'Irrigation meters (' + meters.length + ')'),
+      el('div', { className: 'links' }, meters.map((t) => el('button', { className: 'btn', type: 'button', onclick: () => openMeter(t.n) }, t.addr)))) : null,
     el('details', { className: 'facts' }, el('summary', {}, 'Spots here (' + here.length + ')'),
       here.length ? el('div', { className: 'links' }, here.map((x) => el('button', { className: 'btn', type: 'button', onclick: () => openDetail(x.id) }, x.name))) : el('p', {}, 'None yet.')));
   redrawNotes();
@@ -524,6 +529,34 @@ function drawTags() {
     L.marker([t.lat, t.lon], { icon: L.divIcon({ className: '', html: '<div class="tag' + (selTag === t.n ? ' sel' : '') + '">' + t.n + '</div>', iconSize: [26, 26], iconAnchor: [13, 13] }), title: 'Scan tag ' + t.n, keyboard: true })
       .on('click', () => openTag(t.n)).addTo(tagLayer);
   }
+  drawMeters();
+}
+
+// ---------- irrigation meters (stationary equipment, always on the map) ----------
+const DROP = '<svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5C9 7 5.5 10.6 5.5 14.5a6.5 6.5 0 0 0 13 0C18.5 10.6 15 7 12 2.5z" fill="#fff"/></svg>';
+const meterLayer = L.layerGroup().addTo(map);
+function drawMeters() {
+  meterLayer.clearLayers();
+  for (const t of METERS) {
+    const id = 'm' + t.n;
+    L.marker([t.lat, t.lon], { icon: L.divIcon({ className: '', html: '<div class="meter' + (selTag === id ? ' sel' : '') + '">' + DROP + '</div>', iconSize: [24, 24], iconAnchor: [12, 12] }), title: 'Irrigation meter · ' + t.addr, keyboard: true, zIndexOffset: 300 })
+      .on('click', () => { if (placing) placeAt(L.latLng(t.lat, t.lon)); else openMeter(t.n); }).addTo(meterLayer);
+  }
+}
+function openMeter(n) {
+  const t = METERS.find((x) => x.n === n); if (!t) return;
+  clearSelection(); selTag = 'm' + n; render(); drawTags(); drawLandmarks();
+  const text = ['Canyon Springs irrigation meter', t.addr, t.sec + ' · grid ' + grid(t.lat, t.lon), 'Pin: ' + gmapsLL(t.lat, t.lon)].join('\n');
+  showSheet('meter', closeBtn(),
+    el('span', { className: 'chip', style: '--c:#1971C2' }, el('b'), 'Irrigation meter'),
+    el('h2', {}, t.addr),
+    el('p', { className: 'meta' }, t.sec + ' · grid ' + grid(t.lat, t.lon)),
+    t.approx ? el('div', { className: 'note' }, 'Position estimated from the old sheet. If the pin is off, add a spot where the meter really is.') : null,
+    el('div', { className: 'row' },
+      el('button', { className: 'btn pri', type: 'button', onclick: () => share(text, 'Irrigation meter') }, 'Share'),
+      el('a', { className: 'btn', href: gmapsLL(t.lat, t.lon), target: '_blank', rel: 'noopener' }, 'Open in Maps')),
+    can.write() ? el('div', { className: 'row' }, el('button', { className: 'btn', type: 'button', onclick: () => { closeSheet(); openForm({ id: rid('s'), name: 'Irrigation meter, ' + t.addr + ': ', note: '', cat: 'irrigation', done: false, lat: t.lat, lon: t.lon }, true); } }, 'Report a problem at this meter')) : null);
+  focus(t.lat, t.lon);
 }
 function openTag(n) {
   const t = TAGS.find((x) => x.n === n); if (!t) return;
@@ -828,6 +861,11 @@ function openList(initial) {
         el('span', { className: 'dot', style: '--c:#1F3A5F' }),
         el('span', { className: 'nm' }, 'Scan tag ' + tg.n + ' · ' + tg.addr),
         el('span', { className: 'sub' }, tg.obj + ' · ' + tg.sec + ' · grid ' + grid(tg.lat, tg.lon)))));
+    if (t && METERS.length) for (const m of METERS.filter((x) => ('irrigation meter ' + x.addr + ' ' + x.sec + ' ' + x.obj).toLowerCase().includes(t)))
+      ul.append(el('li', {}, el('button', { type: 'button', onclick: () => openMeter(m.n) },
+        el('span', { className: 'dot', style: '--c:#1971C2' }),
+        el('span', { className: 'nm' }, 'Irrigation meter · ' + m.addr),
+        el('span', { className: 'sub' }, m.sec + ' · grid ' + grid(m.lat, m.lon)))));
     if (!ul.children.length) fill(ul, el('li', { className: 'empty' }, t ? 'Nothing matches that search.' : { done: 'No finished spots yet.', mine: 'Nothing assigned to you right now.', late: 'Nothing is overdue. Nice.', open: can.write() ? 'No open spots. Tap Add spot, then tap the map.' : 'No open spots.' }[filter]));
   };
   q.addEventListener('input', draw);
@@ -1659,7 +1697,7 @@ document.addEventListener('keydown', (e) => {
 let dataUnsubs = [], deepLink = location.hash.slice(1);
 function stopData() {
   dataUnsubs.forEach((u) => u()); dataUnsubs = [];
-  spots = new Map(); secNotes = new Map(); TAGS = []; INFO = null; sync.spots = null;
+  spots = new Map(); secNotes = new Map(); TAGS = []; METERS = []; INFO = null; sync.spots = null;
   shift = null; stopShiftTracking(); crew = new Map(); directory = new Map();
   reports = new Map(); pins = new Map(); onReports.seenOnce = false; rptLayer.clearLayers();
   closeSheet(); stopPlacing(); setTagToggle(); drawTags(); render(); updateClock();
@@ -1696,7 +1734,8 @@ function startData() {
     if (sheet.dataset.view === 'section' && redrawNotes) redrawNotes();
   }, () => { }));
   if (can.read()) dataUnsubs.push(onSnapshot(doc(fs, 'content', 'tags'), (snap) => {
-    TAGS = (snap.exists() && snap.data().list) || []; setTagToggle(); drawTags();
+    const all = (snap.exists() && snap.data().list) || [];
+    METERS = all.filter(isMeter); TAGS = all.filter((t) => !isMeter(t)); setTagToggle(); drawTags();
   }, () => { }));
   // Staff directory for the Assign list. Each staff member keeps their own entry current.
   if (can.read()) dataUnsubs.push(onSnapshot(collection(fs, 'directory'), (snap) => {
