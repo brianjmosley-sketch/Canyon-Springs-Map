@@ -637,7 +637,8 @@ function focus(lat, lon) {
     map.setView(map.unproject(map.project([lat, lon], z).add(off), z), z);
   });
 }
-const closeBtn = () => el('button', { className: 'btn x', type: 'button', onclick: closeSheet, 'aria-label': 'Close' }, 'Close');
+const X_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>';
+const closeBtn = () => { const b = el('button', { className: 'btn x', type: 'button', onclick: closeSheet, 'aria-label': 'Close', title: 'Close' }); b.innerHTML = X_SVG; return b; };
 
 function openForm(s, isNew) {
   clearSelection(); editing = { ...s }; render();

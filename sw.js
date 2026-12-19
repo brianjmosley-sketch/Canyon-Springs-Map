@@ -1,8 +1,8 @@
 // Keeps the app shell on the phone so the map opens with no signal.
 // Bump VERSION whenever app.js, index.html or the map image changes.
-const VERSION = 'cs-map-v6';
+const VERSION = 'cs-map-v7';
 const SHELL = ['./', 'index.html', 'app.js', 'data.js', 'firebase.js', 'leaflet.js', 'leaflet.css', 'map.webp',
-  'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'];
+  'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png', 'fonts/figtree.woff2'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(VERSION).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
