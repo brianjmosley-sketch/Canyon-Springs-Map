@@ -481,7 +481,7 @@ const G_COURT = '<svg width="16" height="16" viewBox="-8 -8 16 16" aria-hidden="
 const G_PLAY = '<svg width="16" height="16" viewBox="-8 -8 16 16" aria-hidden="true"><path d="M-6,6 L-3,-6 L3,-6 L6,6 M-1.5,-6 L-1.5,2 M1.5,-6 L1.5,2 M-2.5,2 H2.5" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const HOUSE = '<svg width="16" height="16" viewBox="-8 -8 16 16" aria-hidden="true"><path d="M-7,1 L0,-6 L7,1 M-5,0 L-5,7 L5,7 L5,0" fill="none" stroke="#fff" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/></svg>';
 const LANDMARKS = [
-  { id: 'rec', name: 'Rec Center', lat: 29.67355, lon: -98.47569, bg: '#245A44', star: true, note: '25026 Canyon Golf Rd · parking lot. Pool to the north, playground behind the lot, basketball and tennis courts to the south.' },
+  { id: 'rec', name: 'Rec Center', lat: 29.67355, lon: -98.47569, bg: '#1F3A5F', star: true, note: '25026 Canyon Golf Rd · parking lot. Pool to the north, playground behind the lot, basketball and tennis courts to the south.' },
   { id: 'pool', name: 'Pool', kind: 'amen', lat: 29.67415, lon: -98.47567, bg: '#0B7285', glyph: G_POOL, note: 'Open 6 AM–11 PM daily, year-round. Cleanings Tue, Thu & Sat 6:30–8:30 AM.' },
   { id: 'play', name: 'Playground', kind: 'amen', lat: 29.67338, lon: -98.47532, bg: '#E67700', glyph: G_PLAY, note: 'Behind the Rec Center parking lot.' },
   { id: 'bball', name: 'Basketball court', kind: 'amen', lat: 29.67293, lon: -98.47553, bg: '#2B8A3E', glyph: G_COURT, note: 'South of the Rec Center parking lot.' },
@@ -670,8 +670,7 @@ function focus(lat, lon) {
     map.setView(map.unproject(map.project([lat, lon], z).add(off), z), z);
   });
 }
-const X_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>';
-const closeBtn = () => { const b = el('button', { className: 'btn x', type: 'button', onclick: closeSheet, 'aria-label': 'Close', title: 'Close' }); b.innerHTML = X_SVG; return b; };
+const closeBtn = () => el('button', { className: 'btn x', type: 'button', onclick: closeSheet, 'aria-label': 'Close' }, 'Close');
 
 function openForm(s, isNew) {
   clearSelection(); editing = { ...s }; render();
@@ -1774,7 +1773,7 @@ function onReports() {
 
 // ---------- sign-in screens ----------
 const gateCard = $('gateCard');
-const logo = () => el('div', { className: 'logo' }, el('img', { src: 'icons/icon-192.png?v=2', alt: '' }), el('div', {}, el('h1', {}, 'Canyon Springs'), el('p', { style: 'margin:0' }, 'Field map')));
+const logo = () => el('div', { className: 'logo' }, el('img', { src: 'icons/icon-192.png', alt: '' }), el('div', {}, el('h1', {}, 'Canyon Springs'), el('p', { style: 'margin:0' }, 'Field map')));
 function gate(...kids) { $('gate').hidden = false; gateCard.replaceChildren(logo(), ...kids.flat(Infinity).filter(Boolean)); }
 function authErr(e) {
   const c = (e && e.code) || '';
