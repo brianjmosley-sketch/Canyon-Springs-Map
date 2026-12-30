@@ -203,6 +203,19 @@ textarea{min-height:110px;resize:vertical}
 .card .linkbtn{background:none;border:0;color:var(--link);font-weight:650;padding:8px 0;cursor:pointer;min-height:44px;font-size:14.5px}
 .logo{display:flex;align-items:center;gap:12px;margin-bottom:8px}
 .logo img{width:48px;height:48px;border-radius:12px}
+
+/* readability pass (Dec 30): bigger small text for phones outdoors, stronger button colors, header that fits */
+:root{--acc:#C8460D}
+.top .grow{min-width:0}
+.top h1{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+@media (max-width:430px){.top{gap:5px;padding-left:12px;padding-right:10px}.top .btn{padding:0 10px}.top .menu{width:42px}#infoBtn{display:none}}
+@media (max-width:370px){.top h1{font-size:15.5px}.top .btn{padding:0 8px}}
+.clock{color:light-dark(#287F39,#69DB7C);border-color:light-dark(#287F39,#69DB7C)}
+.clock.on,.btn.ok{background:#287F39;border-color:#287F39;color:#fff}
+.top small,.steps4 li,.thread time,.timeline time,.clk{font-size:13.5px}
+.contact b,.tile span,.chip,.nlist time,.info dt,.fine,.card .or{font-size:14px}
+.nearrow .sub,.list .sub,.users .sub,.who,.info dd span,.nlist .btn,.share{font-size:14.5px}
+.badge{font-size:12.5px}
 </style>
 </head>
 <body>
