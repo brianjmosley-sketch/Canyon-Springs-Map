@@ -53,7 +53,7 @@ const LAT0 = 29.677, KX = Math.cos(LAT0 * Math.PI / 180) * 111320, KY = 110574;
 const CATS = {
   note: { label: 'Note', c: '#E8590C' },
   repair: { label: 'Repair needed', c: '#C92A2A' },
-  irrigation: { label: 'Irrigation', c: '#1971C2' },
+  irrigation: { label: 'Irrigation control (location only)', c: '#1971C2' },
   landmark: { label: 'Landmark', c: '#6741D9' }
 };
 const $ = (id) => document.getElementById(id);
@@ -186,8 +186,11 @@ const PRIORITY = {
 };
 const WAIT_REASONS = ['Parts or materials', 'A vendor or contractor', 'The homeowner', 'Weather', 'A board decision', 'Management approval', 'Something else'];
 const WO_FIELDS = ['priority', 'assignee', 'assigneeName', 'assignedAt', 'assignedByName', 'stage', 'waitReason', 'reportedAt', 'startedAt'];
-const defaultPriority = (cat) => (cat === 'repair' || cat === 'irrigation' ? 'normal' : 'none');
-const prOf = (x) => x.priority || defaultPriority(x.cat);
+// Irrigation spots only mark where the irrigation controls are, so they are never work orders.
+// Irrigation problems go in as Repair needed.
+const isLoc = (x) => x.cat === 'irrigation';
+const defaultPriority = (cat) => (cat === 'repair' ? 'normal' : 'none');
+const prOf = (x) => (isLoc(x) ? 'none' : x.priority || defaultPriority(x.cat));
 const span = (ms) => {
   const m = Math.max(0, Math.round(Math.abs(ms) / 60000));
   if (m < 60) return m + ' min';
@@ -393,7 +396,7 @@ function render() {
     L.marker([s.lat, s.lon], { icon: icon(s), keyboard: true, title: s.name, riseOnHover: true, zIndexOffset: 1000 })
       .on('click', () => openDetail(s.id)).addTo(layer);
   }
-  $('count').textContent = [...spots.values()].filter((s) => !s.done).length;
+  $('count').textContent = [...spots.values()].filter((s) => !s.done && !isLoc(s)).length;
   if (sheet.dataset.view === 'list' && openList.redraw) openList.redraw();
   if (sheet.dataset.view === 'detail' && photoBox) photoBox.redraw();
 }
@@ -481,7 +484,7 @@ const G_COURT = '<svg width="16" height="16" viewBox="-8 -8 16 16" aria-hidden="
 const G_PLAY = '<svg width="16" height="16" viewBox="-8 -8 16 16" aria-hidden="true"><path d="M-6,6 L-3,-6 L3,-6 L6,6 M-1.5,-6 L-1.5,2 M1.5,-6 L1.5,2 M-2.5,2 H2.5" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const HOUSE = '<svg width="16" height="16" viewBox="-8 -8 16 16" aria-hidden="true"><path d="M-7,1 L0,-6 L7,1 M-5,0 L-5,7 L5,7 L5,0" fill="none" stroke="#fff" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/></svg>';
 const LANDMARKS = [
-  { id: 'rec', name: 'Rec Center', lat: 29.67355, lon: -98.47569, bg: '#245A44', star: true, note: '25026 Canyon Golf Rd · parking lot. Pool to the north, playground behind the lot, basketball and tennis courts to the south.' },
+  { id: 'rec', name: 'Rec Center', lat: 29.67355, lon: -98.47569, bg: '#1F3A5F', star: true, note: '25026 Canyon Golf Rd · parking lot. Pool to the north, playground behind the lot, basketball and tennis courts to the south.' },
   { id: 'pool', name: 'Pool', kind: 'amen', lat: 29.67415, lon: -98.47567, bg: '#0B7285', glyph: G_POOL, note: 'Open 6 AM–11 PM daily, year-round. Cleanings Tue, Thu & Sat 6:30–8:30 AM.' },
   { id: 'play', name: 'Playground', kind: 'amen', lat: 29.67338, lon: -98.47532, bg: '#E67700', glyph: G_PLAY, note: 'Behind the Rec Center parking lot.' },
   { id: 'bball', name: 'Basketball court', kind: 'amen', lat: 29.67293, lon: -98.47553, bg: '#2B8A3E', glyph: G_COURT, note: 'South of the Rec Center parking lot.' },
@@ -555,7 +558,7 @@ function openMeter(n) {
     el('div', { className: 'row' },
       el('button', { className: 'btn pri', type: 'button', onclick: () => share(text, 'Irrigation meter') }, 'Share'),
       el('a', { className: 'btn', href: gmapsLL(t.lat, t.lon), target: '_blank', rel: 'noopener' }, 'Open in Maps')),
-    can.write() ? el('div', { className: 'row' }, el('button', { className: 'btn', type: 'button', onclick: () => { closeSheet(); openForm({ id: rid('s'), name: 'Irrigation meter, ' + t.addr + ': ', note: '', cat: 'irrigation', done: false, lat: t.lat, lon: t.lon }, true); } }, 'Report a problem at this meter')) : null);
+    can.write() ? el('div', { className: 'row' }, el('button', { className: 'btn', type: 'button', onclick: () => { closeSheet(); openForm({ id: rid('s'), name: 'Irrigation meter, ' + t.addr + ': ', note: '', cat: 'repair', done: false, lat: t.lat, lon: t.lon }, true); } }, 'Report a problem at this meter')) : null);
   focus(t.lat, t.lon);
 }
 function openTag(n) {
@@ -670,8 +673,7 @@ function focus(lat, lon) {
     map.setView(map.unproject(map.project([lat, lon], z).add(off), z), z);
   });
 }
-const X_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>';
-const closeBtn = () => { const b = el('button', { className: 'btn x', type: 'button', onclick: closeSheet, 'aria-label': 'Close', title: 'Close' }); b.innerHTML = X_SVG; return b; };
+const closeBtn = () => el('button', { className: 'btn x', type: 'button', onclick: closeSheet, 'aria-label': 'Close' }, 'Close');
 
 function openForm(s, isNew) {
   clearSelection(); editing = { ...s }; render();
@@ -683,7 +685,10 @@ function openForm(s, isNew) {
   const pri = el('select', { id: 'f-pri' }, Object.entries(PRIORITY).map(([k, v]) => el('option', { value: k, selected: k === prOf(s) }, v.label + (v.fix ? ' · fix within ' + span(v.fix) : ''))));
   let priTouched = false;
   pri.addEventListener('change', () => { priTouched = true; });
-  cat.addEventListener('change', () => { editing.cat = cat.value; temp.setIcon(icon(editing)); if (isNew && !priTouched) pri.value = defaultPriority(cat.value); });
+  const priWrap = el('div', {}, el('label', { htmlFor: 'f-pri' }, 'Priority'), pri);
+  const syncPri = () => { priWrap.hidden = cat.value === 'irrigation'; if (cat.value === 'irrigation') pri.value = 'none'; };
+  cat.addEventListener('change', () => { editing.cat = cat.value; temp.setIcon(icon(editing)); if (isNew && !priTouched) pri.value = defaultPriority(cat.value); syncPri(); });
+  syncPri();
   const note = el('textarea', { id: 'f-note', value: s.note || '', placeholder: 'What you saw, what it needs, who to call…', maxLength: 2000 });
   const done = el('input', { type: 'checkbox', id: 'f-done', checked: !!s.done });
   const picked = el('p', { className: 'meta', style: 'margin:6px 0 0' });
@@ -703,7 +708,7 @@ function openForm(s, isNew) {
   },
     el('label', { htmlFor: 'f-name' }, 'Name'), name,
     el('label', { htmlFor: 'f-cat' }, 'Type'), cat,
-    el('label', { htmlFor: 'f-pri' }, 'Priority'), pri,
+    priWrap,
     el('label', { htmlFor: 'f-note' }, 'Notes'), note,
     el('label', { className: 'check', htmlFor: 'f-done' }, done, 'Done / fixed'),
     el('div', { className: 'row', style: 'margin-top:8px' }, el('button', { className: 'btn', type: 'button', onclick: () => photosIn.click() },
@@ -743,13 +748,13 @@ function openDetail(id) {
     el('h2', {}, s.name),
     el('p', { className: 'meta' }, where(s.lat, s.lon)),
     s.note ? el('div', { className: 'note' }, s.note) : null,
-    woSection(s),
+    isLoc(s) ? el('p', { className: 'meta', style: 'margin-top:14px' }, 'Irrigation control location. Not a work order. To report a problem here, add a Repair needed spot.') : woSection(s),
     photoSection(s),
     el('p', { className: 'who' }, who.map((w, i) => [i ? el('br') : null, w])),
     el('div', { className: 'row' },
       el('button', { className: 'btn pri', type: 'button', onclick: () => share(text, s.name) }, 'Share'),
       el('a', { className: 'btn', href: gmapsLL(s.lat, s.lon), target: '_blank', rel: 'noopener' }, 'Open in Maps')),
-    can.write() ? el('div', { className: 'row' }, toggleDone, el('button', { className: 'btn', type: 'button', onclick: () => { closeSheet(); openForm(s, false); } }, 'Edit or move'), del) : null,
+    can.write() ? el('div', { className: 'row' }, isLoc(s) ? null : toggleDone, el('button', { className: 'btn', type: 'button', onclick: () => { closeSheet(); openForm(s, false); } }, 'Edit or move'), del) : null,
     tl);
   tl.append(timelineSection(s)); // after showSheet, which clears the previous sheet's listener
   focus(s.lat, s.lon);
@@ -845,7 +850,8 @@ function openList(initial) {
   const rank = (x) => { const c = clockOf(x); return c ? (c.level === 'late' ? 0 : c.level === 'soon' ? 1 : 2) + (prOf(x) === 'urgent' ? -0.5 : 0) : 3; };
   const draw = () => {
     const t = q.value.trim().toLowerCase();
-    const pass = (x) => filter === 'done' ? x.done : x.done ? false
+    // Irrigation control locations stay off the work lists; a search still finds them.
+    const pass = (x) => isLoc(x) ? !!t : filter === 'done' ? x.done : x.done ? false
       : filter === 'mine' ? x.assignee === me.uid : filter === 'late' ? (clockOf(x) || {}).level === 'late' : true;
     let rows = [...spots.values()].filter((x) => pass(x) && (!t || [x.name, x.note, x.byName, x.updatedByName, x.assigneeName].join(' ').toLowerCase().includes(t)));
     rows = filter === 'done' ? rows.sort((a, b) => (b.doneAt || b.updated) - (a.doneAt || a.updated)) : rows.sort((a, b) => rank(a) - rank(b) || (b.updated || b.at) - (a.updated || a.at));
@@ -869,7 +875,7 @@ function openList(initial) {
     if (!ul.children.length) fill(ul, el('li', { className: 'empty' }, t ? 'Nothing matches that search.' : { done: 'No finished spots yet.', mine: 'Nothing assigned to you right now.', late: 'Nothing is overdue. Nice.', open: can.write() ? 'No open spots. Tap Add spot, then tap the map.' : 'No open spots.' }[filter]));
   };
   q.addEventListener('input', draw);
-  const open = [...spots.values()].filter((x) => !x.done), late = open.filter((x) => (clockOf(x) || {}).level === 'late').length;
+  const open = [...spots.values()].filter((x) => !x.done && !isLoc(x)), late = open.filter((x) => (clockOf(x) || {}).level === 'late').length;
   const mine = open.filter((x) => x.assignee === me.uid).length;
   showSheet('list', closeBtn(), el('h2', {}, 'Spots & work orders'),
     el('p', { className: 'meta' }, open.length + ' open' + (late ? ' · ' + late + ' overdue' : '') + (can.write() && mine ? ' · ' + mine + ' assigned to you' : ''), el('br'),
@@ -945,7 +951,7 @@ function buildReport(person, t0, shifts) {
   const short = (t, max) => { t = String(t || '').split(/\n+/).map((x) => x.trim()).filter(Boolean).join(' · ').replace(/\s+/g, ' '); return t.length > max ? t.slice(0, max - 1) + '…' : t; };
   const done = [...spots.values()].filter((x) => x.done && x.doneAt && inDay(x.doneAt) && (x.doneBy ? x.doneBy === uid : x.doneByName === name)).sort((a, b) => a.doneAt - b.doneAt);
   const doneIds = new Set(done.map((x) => x.id));
-  const found = [...spots.values()].filter((x) => inDay(x.at) && x.by === uid && !doneIds.has(x.id)).sort((a, b) => a.at - b.at);
+  const found = [...spots.values()].filter((x) => inDay(x.at) && x.by === uid && !doneIds.has(x.id) && !isLoc(x)).sort((a, b) => a.at - b.at);
   const notes = [...secNotes.values()].filter((n) => inDay(n.at) && n.by === uid).sort((a, b) => a.at - b.at);
   const date = new Date(t0).toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
   const L = ['CANYON SPRINGS · DAILY REPORT', name, date, ''];
@@ -1429,7 +1435,7 @@ function statusActions(r) {
       spot ? btn('Open crew spot', () => openDetail(spot.id))
         : open ? btn('Make it a crew spot', () => {
           const id = rid('s');
-          saveSpot({ id, name: clip(rcat(r).label + ': ' + r.text, 80), note: 'From a resident report (' + r.name + ', ' + when(r.at) + '):\n' + r.text, cat: r.cat === 'water' ? 'irrigation' : 'repair', done: false, lat: r.lat, lon: r.lon, reportId: r.id }, true);
+          saveSpot({ id, name: clip(rcat(r).label + ': ' + r.text, 80), note: 'From a resident report (' + r.name + ', ' + when(r.at) + '):\n' + r.text, cat: 'repair', done: false, lat: r.lat, lon: r.lon, reportId: r.id }, true);
           setReportStatus(r, 'scheduled', '', '', id);
           toast('Added to the crew spots and marked scheduled. Marking the spot done will mark this fixed.');
           openReportDetail(r.id);
@@ -1774,7 +1780,7 @@ function onReports() {
 
 // ---------- sign-in screens ----------
 const gateCard = $('gateCard');
-const logo = () => el('div', { className: 'logo' }, el('img', { src: 'icons/icon-192.png?v=2', alt: '' }), el('div', {}, el('h1', {}, 'Canyon Springs'), el('p', { style: 'margin:0' }, 'Field map')));
+const logo = () => el('div', { className: 'logo' }, el('img', { src: 'icons/icon-192.png', alt: '' }), el('div', {}, el('h1', {}, 'Canyon Springs'), el('p', { style: 'margin:0' }, 'Field map')));
 function gate(...kids) { $('gate').hidden = false; gateCard.replaceChildren(logo(), ...kids.flat(Infinity).filter(Boolean)); }
 function authErr(e) {
   const c = (e && e.code) || '';
