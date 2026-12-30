@@ -385,7 +385,10 @@ function photoSection(item, kind = 'spots') {
 }
 
 // ---------- pins ----------
+// Irrigation control locations get a water drop so they can't be mistaken for work-order pins.
+const DROP_PIN = '<svg width="31" height="38" viewBox="0 0 26 32" aria-hidden="true"><path d="M13 2C9 8 3.5 13.5 3.5 20a9.5 9.5 0 0 0 19 0C22.5 13.5 17 8 13 2z" fill="#1971C2" stroke="#fff" stroke-width="2.5" stroke-linejoin="round"/><path d="M9 20.5a4 4 0 0 0 3 3.8" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" opacity=".85"/></svg>';
 function icon(s) {
+  if (isLoc(s)) return L.divIcon({ className: '', html: '<div class="drop' + (selected === s.id ? ' sel' : '') + '">' + DROP_PIN + '</div>', iconSize: [31, 38], iconAnchor: [15, 36] });
   const c = (CATS[s.cat] || CATS.note).c, k = !s.done && s.at ? clockOf(s) : null;
   return L.divIcon({ className: '', html: '<div class="pin' + (s.done ? ' done' : '') + (k && k.level === 'late' ? ' late' : '') + (selected === s.id ? ' sel' : '') + '" style="--c:' + c + '"><i></i></div>', iconSize: [28, 28], iconAnchor: [14, 34] });
 }
